@@ -3,8 +3,8 @@
  *
  * Closes the menu when any of the following happens while the menu is open:
  *   - mousedown / touchstart outside the menu (click, tap, or start of drag)
- *   - wheel scroll while the pointer is outside the menu
- *   - mouseleave from the menu element itself
+ *   - wheel scroll while the pointer is outside the menu (configurable)
+ *   - mouseleave from the menu element itself (configurable)
  *
  * The menu element is tracked via `menuEl` (a ref), so the `mouseleave`
  * listener is re-attached whenever the ref changes (e.g. when the menu is
@@ -22,20 +22,18 @@ export function useMenuDismiss(
   menuEl: Ref<HTMLElement | null>,
   isVisible: () => boolean,
   onClose: () => void,
-  /** Optional extra elements that should also be treated as "inside the menu"
-   *  (e.g. the trigger/anchor button). This is critical for mobile when the
-   *  menu is teleported to <body>: a capture-phase `touchstart` listener on
-   *  window fires BEFORE the element-level `@touchstart.stop` handler on the
-   *  trigger; without treating the trigger as inside, the newly-opened menu
-   *  closes instantly on the very same tap. */
-  extraInside?: () => (HTMLElement | null)[] | HTMLElement | null,
+  options: {
+    /** Count trigger elements as inside the menu, including for captured touch events. */
+    extraInside?: () => (HTMLElement | null)[] | HTMLElement | null;
+    dismissOnWheelOrMouseLeave?: () => boolean;
+  } = {},
 ): void {
   function isInsideMenu(target: EventTarget | null): boolean {
     const el = menuEl.value;
     if (!el || !target) return false;
     if (target instanceof Node && el.contains(target)) return true;
-    if (extraInside) {
-      const extras = extraInside();
+    if (options.extraInside) {
+      const extras = options.extraInside();
       const arr = Array.isArray(extras) ? extras : [extras];
       for (const extra of arr) {
         if (extra && target instanceof Node && extra.contains(target)) return true;
@@ -51,13 +49,13 @@ export function useMenuDismiss(
   }
 
   function onWheel(e: WheelEvent): void {
-    if (!isVisible()) return;
+    if (!isVisible() || options.dismissOnWheelOrMouseLeave?.() === false) return;
     if (isInsideMenu(e.target)) return;
     onClose();
   }
 
   function onMouseLeave(): void {
-    if (!isVisible()) return;
+    if (!isVisible() || options.dismissOnWheelOrMouseLeave?.() === false) return;
     onClose();
   }
 

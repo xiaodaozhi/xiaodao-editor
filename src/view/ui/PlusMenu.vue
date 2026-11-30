@@ -175,6 +175,7 @@ const CATEGORY_LABELS = computed<Record<string, string>>(() => ({
 const editor = useEditor();
 // True when FixedToolbar is pinned to the bottom → dropdowns must pop UPWARD.
 const isFixedToolbarBottom = inject(fixedToolbarBottomKey, ref(false));
+const toolbarAnchor = computed(() => props.anchorEl?.closest('.fixed-toolbar') ? props.anchorEl : null);
 const menuEl = ref<HTMLElement | null>(null);
 const scrollEl = ref<HTMLElement | null>(null);
 const selectedIndex = ref(0);
@@ -309,7 +310,7 @@ function recomputePlacement(): void {
     const el = menuEl.value;
     if (!el || !props.anchorEl || !props.rootEl) return;
     const rect = el.getBoundingClientRect();
-    const fromToolbar = !!props.anchorEl.closest('.fixed-toolbar');
+    const fromToolbar = !!toolbarAnchor.value;
     const forceDirection: 'auto' | 'down' | 'up' = fromToolbar
       ? (isFixedToolbarBottom.value ? 'up' : 'down')
       : 'auto';
@@ -441,20 +442,16 @@ function onItemClick(item: SlashCommand): void {
 defineExpose({ onKeyDown });
 
 // --- Auto-dismiss on outside interaction --------------------------------
-// Closes the menu on: mousedown/touchstart outside, wheel outside, and
-// mouseleave from the menu. Replaces the old manual click-outside handler.
-useMenuDismiss(
-  menuEl,
-  () => props.visible,
-  () => emit('close'),
-  () => props.anchorEl,
-);
+useMenuDismiss(menuEl, () => props.visible, () => emit('close'), {
+  extraInside: () => props.anchorEl,
+  dismissOnWheelOrMouseLeave: () => !toolbarAnchor.value,
+});
 
 onMounted(() => {
   stopViewportObserver = onPopupViewportChange(() => {
     recomputePlacement();
     updateScrollState();
-  });
+  }, () => props.visible ? toolbarAnchor.value : null);
 });
 onBeforeUnmount(() => {
   stopViewportObserver?.();

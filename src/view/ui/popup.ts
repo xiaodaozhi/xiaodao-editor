@@ -67,15 +67,25 @@ export function popupViewport(): PopupViewport {
   };
 }
 
-/** Observe both browser resize and mobile visual-viewport changes. */
-export function onPopupViewportChange(handler: () => void): () => void {
+/** Observe viewport changes and, when supplied, scrolling that can move the anchor. */
+export function onPopupViewportChange(
+  handler: () => void,
+  getScrollAnchor?: () => HTMLElement | null,
+): () => void {
   if (typeof window === 'undefined') return () => {};
   const listener = () => handler();
+  const onScroll = ({ target }: Event) => {
+    const anchor = getScrollAnchor?.();
+    if (!anchor) return;
+    if (target === window || (target instanceof Node && target.contains(anchor))) handler();
+  };
+  if (getScrollAnchor) window.addEventListener('scroll', onScroll, true);
   window.addEventListener('resize', listener);
   const visual = window.visualViewport;
   visual?.addEventListener('resize', listener);
   visual?.addEventListener('scroll', listener);
   return () => {
+    if (getScrollAnchor) window.removeEventListener('scroll', onScroll, true);
     window.removeEventListener('resize', listener);
     visual?.removeEventListener('resize', listener);
     visual?.removeEventListener('scroll', listener);
