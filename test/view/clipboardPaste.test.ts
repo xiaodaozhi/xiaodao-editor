@@ -99,3 +99,46 @@ describe('clipboard paste', () => {
     ]);
   });
 });
+
+it('pastes three paragraphs as one undoable change', async () => {
+  const { editor, target } = mountEditor('paragraph');
+  const original = editor.toData();
+  let changes = 0;
+  editor.onChange(() => changes++);
+  await paste(target, 'one\ntwo\nthree');
+  expect(changes).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.toData()).toEqual(original);
+});
+
+it('preserves table cells and text on both sides of a replaced selection', async () => {
+  const { editor, target } = mountEditor('paragraph', 'aXXb');
+  target.focus();
+  await nextTick();
+  const range = document.createRange();
+  range.setStart(target.firstChild!, 1);
+  range.setEnd(target.firstChild!, 3);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  const original = editor.toData();
+  await paste(target, '', '<table><tr><td>one</td><td>two</td></tr></table>');
+  const blocks = editor.toData().blocks;
+  expect(blocks.map(b => b.type)).toEqual(['paragraph', 'table', 'paragraph', 'paragraph']);
+  expect(blocks[1]?.attrs).toMatchObject({ rows: 1, cols: 2 });
+  expect(inlineText(blocks[0]!.content!)).toBe('a');
+  expect(inlineText(blocks[2]!.content!)).toBe('b');
+  editor.undo();
+  expect(editor.toData()).toEqual(original);
+});
+
+it('replaces a cross-block selection together with the paste in one undo', async () => {
+  const { editor, target } = mountEditor('paragraph', 'first');
+  const original = editor.toData();
+  editor.commands.setSelection!({ selection: { kind: 'text',
+    anchor: { blockId: 'target', offset: 2 }, focus: { blockId: 'sibling', offset: 5 },
+  } });
+  await paste(target, 'A\nB');
+  expect(editor.toData().blocks.map(b => inlineText(b.content!))).toEqual(['fiA', 'Bblock']);
+  editor.undo();
+  expect(editor.toData()).toEqual(original);
+});

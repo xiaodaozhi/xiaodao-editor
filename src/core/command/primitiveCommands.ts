@@ -9,7 +9,7 @@
  */
 
 import type { Attrs, BlockId, BlockType, InlineNode, InlineSeq, Mark, Selection } from '../types';
-import { inlineFromString, inlineText, splitInline } from '../types';
+import { inlineText, splitInline } from '../types';
 import { createTransaction } from '../state/Transaction';
 import type { AnyCommandEntry, CommandEntry, Dispatch } from './Command';
 import type { EditorRegistries } from '../extension/Registry';
@@ -165,6 +165,12 @@ function insertBlockCommand(ctx: Ctx): CommandEntry<InsertBlockArgs> {
   };
 }
 
+function insertEmptyDocumentBlock(builder: ReturnType<typeof createTransaction>, ctx: Ctx): void {
+  const type = ctx.registries.defaultBlockType;
+  const id = builder.insertBlock({ parent: null, index: 0, type, attrs: ctx.registries.schema.defaultAttrsFor(type) });
+  builder.setSelection(caretSelection(id, 0));
+}
+
 function removeBlockCommand(ctx: Ctx): CommandEntry<{ id: BlockId }> {
   return {
     name: 'removeBlock',
@@ -231,6 +237,8 @@ function removeBlockCommand(ctx: Ctx): CommandEntry<{ id: BlockId }> {
       if (target) {
         const text = inlineText(target.content);
         builder.setSelection(caretSelection(target.id, text.length));
+      } else {
+        insertEmptyDocumentBlock(builder, ctx);
       }
       dispatch?.(builder.build());
       return true;
@@ -459,13 +467,24 @@ function backspaceCommand(ctx: Ctx): CommandEntry {
       const sel = state.selection;
 
       if (isBlocks(sel) && sel.blockIds.length) {
-        const first = sel.blockIds[0]!;
-        const before = blockBefore(state.doc, first);
+        const selected = new Set(sel.blockIds);
+        const flat = flattenDoc(state.doc);
+        const removed = new Set<BlockId>();
         const builder = createTransaction();
-        for (const id of sel.blockIds) builder.removeBlock(id);
-        const target = before ?? blockAfter(state.doc, sel.blockIds[sel.blockIds.length - 1]!);
+        for (const id of flat) {
+          const parent = parentOf(state.doc, id);
+          if (parent && removed.has(parent)) removed.add(id);
+          else if (selected.has(id)) {
+            removed.add(id);
+            builder.removeBlock(id);
+          }
+        }
+        if (!removed.size) return false;
+        const first = flat.findIndex((id) => removed.has(id));
+        const target = flat[first - 1] ?? flat.find((id) => !removed.has(id));
+        if (target) builder.setSelection(caretSelection(target, inlineText(requireBlock(state.doc, target).content).length));
+        else insertEmptyDocumentBlock(builder, ctx);
         addNestingSyncToBuilder(state, builder, ctx);
-        if (target) builder.setSelection(caretSelection(target.id, inlineText(target.content).length));
         dispatch?.(builder.build());
         return true;
       }
@@ -479,12 +498,12 @@ function backspaceCommand(ctx: Ctx): CommandEntry {
         const [start, end] = sel.anchor.offset <= sel.focus.offset
           ? [sel.anchor.offset, sel.focus.offset]
           : [sel.focus.offset, sel.anchor.offset];
-        const text = inlineText(block.content);
-        const next = inlineFromString(text.slice(0, start) + text.slice(end));
+        const [left] = splitInline(block.content, start);
+        const [, right] = splitInline(block.content, end);
+        const next = [...left, ...right];
         const builder = createTransaction();
         builder.setText(block.id, next);
         builder.setSelection(caretSelection(block.id, start));
-        builder.skipDomWrite([block.id]);
         dispatch?.(builder.build());
         return true;
       }
@@ -518,6 +537,19 @@ function backspaceCommand(ctx: Ctx): CommandEntry {
 
         const builder = createTransaction();
         builder.setText(start.blockId, mergedContent);
+        // The unselected tail can include children of several selected ancestors.
+        // Lift each surviving subtree in document order before deleting those ancestors.
+        const removed = new Set(flat.slice(startIdx + 1, endIdx + 1));
+        const insertions = new Map<BlockId, number>();
+        for (const id of flat.slice(endIdx + 1)) {
+          let ancestor = parentOf(state.doc, id);
+          if (!ancestor || !removed.has(ancestor)) continue;
+          let branch = ancestor;
+          while ((ancestor = parentOf(state.doc, branch)) && removed.has(ancestor)) branch = ancestor;
+          const slot = insertions.get(branch) ?? indexOf(state.doc, branch);
+          builder.moveBlock(id, ancestor, slot);
+          insertions.set(branch, slot + 1);
+        }
         // Remove blocks from endIdx down to startIdx+1 (end block inclusive).
         for (let i = endIdx; i > startIdx; i--) {
           builder.removeBlock(flat[i]!);
@@ -584,6 +616,26 @@ function backspaceCommand(ctx: Ctx): CommandEntry {
 }
 
 /** Move caret to the end of the previous block (document order). */
+function deleteForwardCommand(ctx: Ctx): CommandEntry {
+  return {
+    name: 'deleteForward',
+    run: () => (state, dispatch) => {
+      const sel = state.selection;
+      if (isBlocks(sel) || (isText(sel) && !isCollapsed(sel))) {
+        return backspaceCommand(ctx).run()(state, dispatch);
+      }
+      const focus = ensureCaretOrText(sel);
+      if (!focus) return false;
+      const block = getBlock(state.doc, focus.blockId);
+      if (!block || focus.offset < inlineText(block.content).length) return false;
+      const next = blockAfter(state.doc, block.id);
+      if (!next || !ctx.registries.schema.hasText(next.type)
+        || ctx.registries.schema.isIsolating(next.type) || ctx.registries.schema.isIsolating(block.type)) return false;
+      return mergeBlockCommand(ctx).run({ id: next.id })(state, dispatch);
+    },
+  };
+}
+
 function moveToPreviousBlockCommand(): CommandEntry {
   return {
     name: 'moveToPreviousBlock',
@@ -1541,6 +1593,7 @@ export function createPrimitiveCommands(registries: EditorRegistries): AnyComman
     mergeBlockCommand(ctx),
     enterCommand(ctx),
     backspaceCommand(ctx),
+    deleteForwardCommand(ctx),
     moveToPreviousBlockCommand(),
     moveToNextBlockCommand(),
     setSelectionCommand(),

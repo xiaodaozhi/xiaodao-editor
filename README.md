@@ -354,7 +354,8 @@ const extensions = [
   ...BuiltinExtensions.filter((e) => e.name !== 'image'),
   createImageExtension({
     upload,
-    onFileCleanup: (fileId) => api.deleteCloudFile(fileId),
+    // Undo can restore this reference. Recheck persisted references before collection.
+    onFileCleanup: (fileId) => api.scheduleFileCollection(fileId),
   }),
 ];
 ```

@@ -14,7 +14,7 @@ export const KeymapExtension: Extension = {
   keymap: [
     { key: 'Enter', command: 'enter' },
     { key: 'Backspace', command: 'backspace' },
-    { key: 'Delete', command: 'backspace' },
+    { key: 'Delete', command: 'deleteForward' },
     // Tab: 在支持缩进的文本块中增加缩进层级。
     // Shift-Tab: 减少缩进层级。
     { key: 'Tab', command: 'indentBlock' },

@@ -10,7 +10,7 @@
 import type { DocState, Selection } from '../types';
 import type { Plugin, PluginInitContext, PluginState } from '../plugin/Plugin';
 import type { Transaction } from './Transaction';
-import { applySteps, type ApplyResult } from './Step';
+import { applySteps, type Step, type ApplyResult } from './Step';
 
 export interface EditorState {
   readonly doc: DocState;
@@ -43,14 +43,15 @@ export function applyTransaction(
   tr: Transaction,
   plugins: readonly TransactionApplier[],
   ctx: PluginInitContext,
+  inverse?: Step[][],
 ): ApplyTransactionResult {
-  const { doc, changed, removed } = applySteps(state.doc, tr.steps);
+  const { doc, changed, removed } = applySteps(state.doc, tr.steps, inverse);
   const selection = tr.selectionAfter ?? state.selection;
 
   const pluginState: Record<string, PluginState> = { ...state.pluginState };
   for (const plugin of plugins) {
     if (plugin.applyTransaction) {
-      pluginState[plugin.name] = plugin.applyTransaction(tr, state, doc, selection, ctx);
+      pluginState[plugin.name] = plugin.applyTransaction(tr, state, doc, selection, ctx, { changed, removed });
     }
   }
 

@@ -245,7 +245,8 @@ const extensions = [
   ...BuiltinExtensions.filter((e) => e.name !== 'image'),
   createImageExtension({
     upload,
-    onFileCleanup: (fileId) => api.deleteCloudFile(fileId),
+    // 撤销可恢复引用。延迟回收前，请重新检查已保存文档的引用。
+    onFileCleanup: (fileId) => api.scheduleFileCollection(fileId),
   }),
 ];
 ```

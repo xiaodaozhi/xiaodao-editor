@@ -1,3 +1,5 @@
+import type { Attrs } from '../core/types';
+import { tableToMarkdownLines } from '../core/serialize/markdownOutput';
 /**
  * Table block data structures (stored in block attrs).
  *
@@ -1043,43 +1045,10 @@ export function cellPlainText(cell: TableCellData): string {
 }
 
 /** Escape a Markdown table cell body so pipes/newlines don't break the grid. */
-export function escapeMdCell(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
-}
+export { escapeMdCell } from '../core/serialize/markdownOutput';
 
-/** Build a Markdown pipe-delimited table (compatible with GitHub). */
 export function tableToMarkdown(attrs: TableAttrs): string {
-  const lines: string[] = [];
-  const colWidthsPx = attrs.colWidths;
-  void colWidthsPx; // column widths have no Markdown equivalent
-  const header: string[] = [];
-  const sep: string[] = [];
-  for (let c = 0; c < attrs.cols; c++) {
-    const cell = attrs.cells[0]?.[c];
-    const text = cell && !cell.covered ? cellPlainText(cell) : '';
-    header.push(escapeMdCell(text));
-    sep.push(attrs.headerRow ? '---' : '-');
-  }
-  const startRow = attrs.headerRow ? 1 : 0;
-  if (attrs.headerRow) {
-    lines.push(`| ${header.join(' | ')} |`);
-    lines.push(`| ${sep.join(' | ')} |`);
-  } else {
-    // No header row: emit plain table with an empty first separator row so
-    // markdown parsers still detect a table (GFM requires header + sep).
-    lines.push(`| ${header.join(' | ')} |`);
-    lines.push(`| ${sep.join(' | ')} |`);
-  }
-  for (let r = startRow; r < attrs.rows; r++) {
-    const cells: string[] = [];
-    for (let c = 0; c < attrs.cols; c++) {
-      const cell = attrs.cells[r]?.[c];
-      const text = cell && !cell.covered ? cellPlainText(cell) : '';
-      cells.push(escapeMdCell(text));
-    }
-    lines.push(`| ${cells.join(' | ')} |`);
-  }
-  return lines.join('\n');
+  return tableToMarkdownLines(attrs as unknown as Attrs).join('\n');
 }
 
 /** Build an HTML <table> representation. */

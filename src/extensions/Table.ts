@@ -1075,6 +1075,7 @@ const TableBlock = defineComponent({
     // --- Tab / Shift+Tab navigation + "last cell → new row" --------------
 
     function onCellKeyDown(r: number, c: number, el: HTMLDivElement, ev: KeyboardEvent): void {
+      if (composingCell || ev.isComposing || ev.keyCode === 229) return;
       // Enter in cell → exit editing, then enter select mode for this cell.
       // Exception: code block cells allow Enter to insert a newline (\n),
       // matching the text-block codeBlock behavior. This takes priority
@@ -1371,7 +1372,9 @@ const TableBlock = defineComponent({
     // per-cell onKeyDown props which could fail to fire when Vue patches
     // the element between innerHTML (non-editing) and children (editing)
     // modes. The container's onKeyDown prop is stable and always fires.
+    let composingCell = false;
     function onContainerKeyDown(ev: KeyboardEvent): void {
+      if (composingCell || ev.isComposing || ev.keyCode === 229) return;
       // Read-only: cells are non-editable and no table keyboard interaction
       // (cell navigation, Backspace-to-paragraph, etc.) may run.
       if (!editable.value) return;
@@ -1755,6 +1758,7 @@ const TableBlock = defineComponent({
 
     // Global keydown for when a row/col/cell/all is selected (not focused).
     function onDocKeyDown(ev: KeyboardEvent): void {
+      if (composingCell || ev.isComposing || ev.keyCode === 229) return;
       // Read-only: no table keyboard interaction.
       if (!editable.value) return;
       const sel = tableSel.value;
@@ -3129,6 +3133,8 @@ const TableBlock = defineComponent({
           onMouseover: onContainerMouseOver,
           onDblclick: onContainerDblClick,
           onFocusout: onContainerFocusOut,
+          onCompositionstart: () => { composingCell = true; },
+          onCompositionend: () => { composingCell = false; },
           onKeydown: onContainerKeyDown,
         },
         children,

@@ -182,6 +182,13 @@ body.theme-light {
   min-height: 200px;
 }
 
+.block-editor > .clipboard-error {
+  padding: 0.5em 0.75em;
+  color: var(--be-text);
+  background: var(--be-bg);
+  border-bottom: 1px solid currentColor;
+}
+
 /* During block dragging, disable ALL text selection across the editor tree
    so mousing over target blocks doesn't leave a half-visible text selection
    that flickers with pointer movement. The class is set on the editor root
@@ -999,6 +1006,7 @@ body.theme-light {
 
 .slash-menu {
   position: fixed;
+  box-sizing: border-box;
   /* Sits above the FixedToolbar (z-index 60) so when the menu is anchored
      to a button inside the bar (or otherwise overlaps it), it never
      passes UNDER the bar's buttons. Previously 50: too low, the
@@ -1168,6 +1176,7 @@ body.theme-light {
 
 .block-settings-menu {
   position: fixed;
+  box-sizing: border-box;
   /* Same reasoning as .slash-menu: this menu is also triggered from the
      FixedToolbar's grip handle, and must stay above the bar (z-index 60)
      so it never visually passes UNDER the toolbar's buttons when they

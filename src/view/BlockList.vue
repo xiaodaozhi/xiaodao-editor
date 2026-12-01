@@ -6,8 +6,7 @@
   `Block.children` (and `DocState.parent`): `attrs.indent` is a derived
   shadow kept for backward compatibility with the CSS indent class pipeline.
 
-  Passes hoveredBlockId and focusedBlockId to each BlockHost so handles
-  can be shown/hidden correctly. On mouseleave of the entire list, emits
+  Resolves handle visibility per block so only the affected hosts update. On mouseleave of the entire list, emits
   hoverChange(null) to clear the hover state.
 
   All props and events are forwarded verbatim to the recursively-rendered
@@ -33,13 +32,13 @@
         :ref="(el) => setHostRef(item.id, el as InstanceType<typeof BlockHost> | null)"
         :block="item.block"
         :placeholder="!isNested && index === 0 ? firstBlockPlaceholder : undefined"
-        :hovered-block-id="hoveredBlockId"
-        :focused-block-id="focusedBlockId"
-        :has-text-selection="hasTextSelection"
-        :dragging-block-id="draggingBlockId"
-        :drop-target-block-id="dropTargetBlockId"
-        :drop-position="dropPosition"
-        :menu-open-block-id="menuOpenBlockId"
+        :hovered-block-id="hoveredBlockId === item.id || focusedBlockId === item.id ? hoveredBlockId : null"
+        :has-text-selection="hasTextSelection && handleBlockId === item.id"
+        :focused-block-id="focusedBlockId === item.id ? item.id : null"
+        :dragging-block-id="draggingBlockId === item.id ? item.id : null"
+        :drop-target-block-id="dropTargetBlockId === item.id ? item.id : null"
+        :drop-position="dropTargetBlockId === item.id ? dropPosition : undefined"
+        :menu-open-block-id="menuOpenBlockId === item.id ? item.id : null"
         @open-settings-menu="onOpenSettingsMenu"
         @open-plus-menu="onOpenPlusMenu"
         @slash-trigger="onSlashTrigger"
@@ -116,6 +115,8 @@ const emit = defineEmits<{
   /** 文本块获得光标 / 非文本块获得焦点时冒泡，统一由 BlockEditor 处理。 */
   focusIn: [blockId: BlockId];
 }>();
+
+const handleBlockId = computed(() => props.hoveredBlockId ?? props.focusedBlockId);
 
 const hostRefs = new Map<BlockId, InstanceType<typeof BlockHost>>();
 

@@ -526,7 +526,7 @@
 
 <script setup lang="ts">
 import { computed, ref, inject, shallowRef, reactive, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import { onPopupViewportChange, placeBelow, popupViewport } from './popup';
+import { fixedBottomInset, onPopupViewportChange, placeBelow } from './popup';
 import { useEditor, fixedToolbarBottomKey } from '../context';
 import { useMenuScroll } from './useMenuScroll';
 import { useMenuDismiss } from './useMenuDismiss';
@@ -579,6 +579,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: [];
+  clipboardError: [];
 }>();
 
 const { t } = useI18n();
@@ -914,15 +915,14 @@ function setBgColor(key: string): void {
 //   3. `document.execCommand('copy')` via an offscreen textarea: needed for
 //      non-secure contexts (file://, http://) where navigator.clipboard is
 //      undefined.
-async function copyBlock(): Promise<void> {
-  const b = currentBlock.value;
-  if (!b) return;
+async function copyBlock(b = currentBlock.value): Promise<boolean> {
+  if (!b) return false;
   // Equation blocks carry their content in `attrs.expression`, not inline text.
   const text = b.type === 'equation'
     ? String((b.attrs as { expression?: unknown }).expression ?? '')
-    : inlineText(b.content);
-  const payload = JSON.stringify({ id: b.id, type: b.type, attrs: b.attrs, text });
-  const htmlPayload = `<meta charset="utf-8"><!-- blockeditor:${payload.replace(/--/g, '\\-\\-')} -->${
+    : inlineText(b.content) || editor.registries.serializers.markdownFor(b) || '';
+  const payload = JSON.stringify({ id: b.id, type: b.type, attrs: b.attrs, content: b.content, text });
+  const htmlPayload = `<meta charset="utf-8"><!-- blockeditor:${payload.replace(/--/g, '\\u002d\\u002d')} -->${
     escapeHtml(text)
   }`;
 
@@ -958,6 +958,8 @@ async function copyBlock(): Promise<void> {
 
   // 3. Fallback to execCommand via offscreen textarea.
   if (!ok) ok = fallbackCopyText(text);
+  if (!ok) emit('clipboardError');
+  return ok;
 }
 
 function escapeHtml(s: string): string {
@@ -1000,7 +1002,13 @@ function fallbackCopyText(text: string): boolean {
 }
 
 function cutBlock(): void {
-  void copyBlock().then(() => editor.commands.removeBlock?.({ id: props.blockId }));
+  const block = props.blockId && editor.getState().doc.blocks.get(props.blockId);
+  if (!block) return;
+  void copyBlock(block).then((copied) => {
+    if (copied && editor.editable && editor.getState().doc.blocks.get(block.id) === block) {
+      editor.commands.removeBlock?.({ id: block.id });
+    }
+  });
 }
 
 // SVG icon strings for action items
@@ -1155,8 +1163,7 @@ const menuStyle = computed(() => {
     '--scroll-max-height': `${Math.max(MENU_MIN_HEIGHT, maxScrollAreaHeight)}px`,
   };
   if (above) {
-    const viewportH = popupViewport().bottom;
-    base.bottom = `${Math.max(0, viewportH - position.value.bottom)}px`;
+    base.bottom = `${fixedBottomInset(position.value.bottom)}px`;
     base.top = 'auto';
   } else {
     base.top = `${position.value.top}px`;

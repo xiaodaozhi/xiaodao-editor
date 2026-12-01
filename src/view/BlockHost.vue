@@ -55,7 +55,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, type Component } from 'vue';
+import { computed, ref, toRaw, type Component } from 'vue';
 import type { Block, BlockId } from '../core/types';
 import { useEditor, useEditable } from './context';
 import BlockContent from './BlockContent.vue';
@@ -150,7 +150,7 @@ function onFocusIn(blockId: BlockId): void {
 const resolvedComponent = computed<Component>(() => {
   const spec = editor.registries.renderers.get(props.block.type);
   if (spec?.component) {
-    return spec.component as Component;
+    return toRaw(spec.component) as Component;
   }
   return BlockContent;
 });

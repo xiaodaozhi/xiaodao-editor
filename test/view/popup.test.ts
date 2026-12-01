@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { placeBelow, popupViewport } from '@/view/ui/popup';
+import { fixedBottomInset, placeBelow, popupViewport } from '@/view/ui/popup';
 
 const originalVisualViewport = Object.getOwnPropertyDescriptor(window, 'visualViewport');
 const originalClientWidth = Object.getOwnPropertyDescriptor(document.documentElement, 'clientWidth');
@@ -41,6 +41,17 @@ describe('popup viewport positioning', () => {
     expect(placement.top).toBe(44);
     expect(placement.bottom).toBe(324);
     expect(popupViewport().bottom).toBe(420);
+    expect(fixedBottomInset(placement.bottom)).toBe(520);
+  });
+
+  it('limits the whole menu to the remaining space even in a short viewport', () => {
+    setLayoutViewport(390, 844);
+    setVisualViewport({ offsetLeft: 0, offsetTop: 100, width: 390, height: 170 });
+    const placement = placeBelow(document.body, new DOMRect(20, 205, 40, 36), { width: 260, height: 360 });
+
+    expect(placement.above).toBe(true);
+    expect(placement.bottom - placement.availableHeight).toBe(106);
+    expect(fixedBottomInset(placement.bottom)).toBe(645);
   });
 
   it('keeps popup coordinates inside a panned visual viewport', () => {

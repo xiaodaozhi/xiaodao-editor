@@ -1,3 +1,4 @@
+import { inlineToMarkdown, tableToMarkdownLines, NO_TABLE_HEADER } from './serialize/markdownOutput';
 /**
  * The `Editor` facade: the framework-agnostic core's public surface. It owns
  * the registries, the current `EditorState`, the history manager, the command
@@ -14,6 +15,7 @@
 import type { Attrs, Block, BlockId, DocState, DocumentData, InlineSeq, JSONValue, Mark, Selection, TextRun } from './types';
 import { docFromData, docToData, depthOf, flatten, getBlock } from './state/store';
 import { applyTransaction, createState, type EditorState } from './state/EditorState';
+import type { Step } from './state/Step';
 import type { Transaction } from './state/Transaction';
 import { buildRegistries, type EditorRegistries } from './extension/Registry';
 import type { Extension } from './extension/Extension';
@@ -128,7 +130,7 @@ export class Editor {
     // an object keeps the existing JSON path. Both reuse `seedEmptyDocument`
     // and the unknown-block-type dev check downstream.
     const initialDoc = typeof config.initialData === 'string'
-      ? markdownToDoc(config.initialData)
+      ? markdownToDoc(config.initialData, this.registries)
       : docFromData(config.initialData ?? { blocks: [] }).doc;
     const docWithContent = initialDoc.root.length === 0 ? this.seedEmptyDocument(initialDoc.id) : initialDoc;
 
@@ -159,24 +161,14 @@ export class Editor {
       name: 'undo',
       run: () => (_state, dispatch) => {
         if (!dispatch) return this._history.canUndo();
-        const tr = this._history.undo();
-        if (tr) {
-          dispatch(tr);
-          return true;
-        }
-        return false;
+        return this.undo();
       },
     });
     this.registries.commands.register({
       name: 'redo',
       run: () => (_state, dispatch) => {
         if (!dispatch) return this._history.canRedo();
-        const tr = this._history.redo();
-        if (tr) {
-          dispatch(tr);
-          return true;
-        }
-        return false;
+        return this.redo();
       },
     });
 
@@ -206,7 +198,7 @@ export class Editor {
    * the editor can restore them on import.
    */
   toMarkdown(): string {
-    return docToMarkdown(this.state.doc);
+    return docToMarkdown(this.state.doc, this.registries);
   }
 
   /** Replace the whole document (e.g. when applying an externally loaded doc). Resets history. */
@@ -223,7 +215,7 @@ export class Editor {
    * restores one empty paragraph.
    */
   setDocFromMarkdown(markdown: string): void {
-    this.adoptDoc(markdownToDoc(markdown));
+    this.adoptDoc(markdownToDoc(markdown, this.registries));
   }
 
   /** Take ownership of a normalized document and reset the editor state. */
@@ -240,7 +232,7 @@ export class Editor {
     // must be torn down before we re-run `init`: otherwise we'd
     // collide on names. Plugins' own `onDestroy` hooks get their chance
     // to release resources first, just like `destroy()` does.
-    for (const plugin of this.registries.plugins) plugin.onDestroy?.();
+    for (const plugin of this.registries.plugins) plugin.onDestroy?.(this.pluginCtx);
     this.extensionMethods.clear();
     for (const plugin of this.registries.plugins) {
       if (plugin.init) pluginState[plugin.name] = plugin.init(next, this.pluginCtx);
@@ -290,25 +282,25 @@ export class Editor {
   // --- Mutation -----------------------------------------------------------
 
   dispatch(tr: Transaction): void {
+    this.apply(tr);
+  }
+
+  private apply(tr: Transaction, commitHistory?: () => void): void {
     const prev = this.state;
-    const result = applyTransaction(prev, tr, this.registries.plugins, this.pluginCtx);
+    const inverses: Step[][] | undefined = tr.meta.addToHistory === false || !tr.steps.length ? undefined : [];
+    const result = applyTransaction(prev, tr, this.registries.plugins, this.pluginCtx, inverses);
     this.state = result.state;
-    this._history.record(tr, prev.selection, prev.doc);
+    if (commitHistory) commitHistory();
+    else if (inverses) this._history.record(tr, prev.selection, prev.doc, inverses.reverse().flat());
     this.notify(result);
   }
 
   undo(): boolean {
-    const tr = this._history.undo();
-    if (!tr) return false;
-    this.dispatch(tr);
-    return true;
+    return !!this._history.undo((tr, commit) => this.apply(tr, commit));
   }
 
   redo(): boolean {
-    const tr = this._history.redo();
-    if (!tr) return false;
-    this.dispatch(tr);
-    return true;
+    return !!this._history.redo((tr, commit) => this.apply(tr, commit));
   }
 
   canUndo(): boolean {
@@ -401,7 +393,7 @@ export class Editor {
     // `<BlockEditor>`), so defensive second calls must not re-run `onDestroy`.
     if (this.destroyed) return;
     this.destroyed = true;
-    for (const plugin of this.registries.plugins) plugin.onDestroy?.();
+    for (const plugin of this.registries.plugins) plugin.onDestroy?.(this.pluginCtx);
     this.listeners.clear();
     // Drop any extension-attached callables so a destroyed editor can be
     // garbage-collected. `onDestroy` hooks should have already un-registered
@@ -447,37 +439,6 @@ export function hasBlock(editor: Editor, id: BlockId): boolean {
 // nothing). Inline marks: bold, italic, underline, strikethrough, inline code
 // and links. Color/background-color marks have no Markdown equivalent, so
 // they are emitted as plain text on export and dropped on import.
-
-const ESCAPE_RE = /([\\`*_[\]])/g;
-
-function escapeMdText(s: string): string {
-  return s.replace(ESCAPE_RE, '\\$1');
-}
-
-function hasMark(run: TextRun, type: string): boolean {
-  return !!run.marks?.some((m) => m.type === type);
-}
-
-/** Serialize a single InlineSeq into a Markdown inline string. */
-function inlineToMarkdown(seq: InlineSeq): string {
-  let out = '';
-  for (const run of seq) {
-    if (run.type !== 'text') continue;
-    const text = run.text;
-    if (text.length === 0) continue;
-    const marks = run.marks ?? [];
-    let s = hasMark(run, 'code') ? `\`${text}\`` : escapeMdText(text);
-    if (hasMark(run, 'bold')) s = `**${s}**`;
-    if (hasMark(run, 'italic')) s = `*${s}*`;
-    if (hasMark(run, 'strikethrough')) s = `~~${s}~~`;
-    if (hasMark(run, 'underline')) s = `++${s}++`;
-    const link = marks.find((m) => m.type === 'link');
-    const href = typeof link?.attrs?.href === 'string' ? link.attrs.href : undefined;
-    if (href) s = `[${s}](${href})`;
-    out += s;
-  }
-  return out;
-}
 
 interface InlineToken {
   readonly type: 'text' | 'bold' | 'italic' | 'strikethrough' | 'underline' | 'code' | 'link';
@@ -660,37 +621,6 @@ function blockPlainText(block: Block): string {
   return block.content.reduce((acc, r) => (r.type === 'text' ? acc + r.text : acc), '');
 }
 
-interface TableCellShape {
-  readonly covered?: boolean;
-  readonly content?: InlineSeq;
-}
-
-function tableToMarkdownLines(attrs: Attrs): string[] {
-  const rows = typeof attrs.rows === 'number' ? attrs.rows : 0;
-  const cols = typeof attrs.cols === 'number' ? attrs.cols : 0;
-  const rawCells = Array.isArray(attrs.cells) && attrs.cells.length > 0 ? attrs.cells : [];
-  const headerRow = attrs.headerRow === true;
-  if (rows === 0 || cols === 0) return [];
-  const cellText = (r: number, c: number): string => {
-    const row = rawCells[r] as JSONValue[] | undefined;
-    const cell = row?.[c] as TableCellShape | undefined;
-    if (!cell || cell.covered) return '';
-    return escapeMdCell(inlineToMarkdown(cell.content ?? []));
-  };
-  const header = Array.from({ length: cols }, (_, c) => cellText(0, c));
-  const sep = Array.from({ length: cols }, () => '---');
-  const body: string[] = [];
-  const start = headerRow ? 1 : 0;
-  for (let r = start; r < rows; r++) {
-    body.push(`| ${Array.from({ length: cols }, (_, c) => cellText(r, c)).join(' | ')} |`);
-  }
-  return [`| ${header.join(' | ')} |`, `| ${sep.join(' | ')} |`, ...body];
-}
-
-function escapeMdCell(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
-}
-
 /** Markdown output for a block in document order. */
 interface MdChunk {
   /** Markdown lines for this block. An empty array represents an empty paragraph. */
@@ -710,7 +640,7 @@ function isListType(t: string): boolean {
 }
 
 /** Serialize a block and its descendants in depth-first order. */
-function blockToChunks(doc: DocState, id: BlockId): MdChunk[] {
+function blockToChunks(doc: DocState, id: BlockId, registries: EditorRegistries): MdChunk[] {
   const block = doc.blocks.get(id);
   if (!block) return [];
   // authoritative level from parent-chain depth.
@@ -721,7 +651,10 @@ function blockToChunks(doc: DocState, id: BlockId): MdChunk[] {
   const inline = (b: Block): string => inlineToMarkdown(b.content);
 
   let lines: string[] = [];
-  switch (block.type) {
+  const custom = registries.serializers.markdownFor(block);
+  if (custom !== undefined) {
+    if (custom) lines = custom.split('\n').map((line) => pad + line);
+  } else switch (block.type) {
     case 'heading': {
       const level0 = typeof block.attrs?.level === 'number' ? block.attrs.level : 1;
       const clamped = Math.max(1, Math.min(6, level0));
@@ -738,7 +671,8 @@ function blockToChunks(doc: DocState, id: BlockId): MdChunk[] {
     case 'codeBlock': {
       const lang = typeof block.attrs?.language === 'string' && block.attrs.language ? block.attrs.language : '';
       const code = blockPlainText(block);
-      const fence = code.includes('```') ? '````' : '```';
+      const longest = Array.from(code.matchAll(/`+/g), (match) => match[0].length);
+      const fence = '`'.repeat(longest.reduce((n, length) => Math.max(n, length + 1), 3));
       lines = [`${pad}${fence}${lang}`, ...code.split('\n').map((l) => `${pad}${l}`), `${pad}${fence}`];
       break;
     }
@@ -772,7 +706,7 @@ function blockToChunks(doc: DocState, id: BlockId): MdChunk[] {
       break;
     }
     case 'table': {
-      lines = tableToMarkdownLines(block.attrs ?? {});
+      lines = tableToMarkdownLines(block.attrs ?? {}).map((line) => pad + line);
       break;
     }
     case 'tableOfContents': {
@@ -798,16 +732,16 @@ function blockToChunks(doc: DocState, id: BlockId): MdChunk[] {
   const out: MdChunk[] = [];
   if (lines.length > 0 || block.type === 'paragraph') out.push({ lines, level, type: block.type });
   for (const childId of block.children) {
-    out.push(...blockToChunks(doc, childId));
+    out.push(...blockToChunks(doc, childId, registries));
   }
   return out;
 }
 
 /** Serialize the editor's whole document state straight into a Markdown string. */
-function docToMarkdown(doc: DocState): string {
+function docToMarkdown(doc: DocState, registries: EditorRegistries): string {
   const chunks: MdChunk[] = [];
   for (const rootId of doc.root) {
-    chunks.push(...blockToChunks(doc, rootId));
+    chunks.push(...blockToChunks(doc, rootId, registries));
   }
 
   const out: string[] = [];
@@ -894,9 +828,9 @@ function parseLine(line: string): ParsedBlock | null {
 }
 
 type LogicalBlock
-  = | { kind: 'fence'; lang: string; body: string[] }
-    | { kind: 'table'; lines: string[] }
-    | { kind: 'math'; body: string[] }
+  = | { kind: 'fence'; indent: number; lang: string; body: string[] }
+    | { kind: 'table'; indent: number; lines: string[]; headerRow: boolean }
+    | { kind: 'math'; indent: number; body: string[] }
     | { kind: 'lines'; lines: string[] };
 
 /** Split raw markdown into top-level logical blocks (code fences, tables). */
@@ -913,20 +847,21 @@ function splitBlocks(md: string): LogicalBlock[] {
 
   while (i < rawLines.length) {
     const line = rawLines[i] ?? '';
+    const indent = line.length - line.trimStart().length;
     const fence = /^(\s*)(```+|~~~+)\s*(\S*)\s*$/.exec(line);
     if (fence) {
       flush();
-      const fenceChar = fence[2]![0];
+      const closeFence = new RegExp('^\\s*' + fence[2]![0] + '{' + fence[2]!.length + ',}\\s*$');
       const lang = fence[3] ?? '';
       const body: string[] = [];
       i += 1;
       while (i < rawLines.length) {
         const l = rawLines[i]!;
-        if (new RegExp(`^\\s*${fenceChar}{3,}\\s*$`).test(l)) break;
-        body.push(l);
+        if (closeFence.test(l)) break;
+        body.push(l.slice(Math.min(indent, l.length - l.trimStart().length)));
         i += 1;
       }
-      blocks.push({ kind: 'fence', lang, body });
+      blocks.push({ kind: 'fence', indent, lang, body });
       i += 1;
       continue;
     }
@@ -942,14 +877,14 @@ function splitBlocks(md: string): LogicalBlock[] {
       while (i < rawLines.length) {
         const l = rawLines[i]!;
         if (/^\s*\${2,3}\s*$/.test(l)) break;
-        body.push(l);
+        body.push(l.slice(Math.min(indent, l.length - l.trimStart().length)));
         i += 1;
       }
-      blocks.push({ kind: 'math', body });
+      blocks.push({ kind: 'math', indent, body });
       i += 1;
       continue;
     }
-    if (line.includes('|') && i + 1 < rawLines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(rawLines[i + 1] ?? '')) {
+    if (line.includes('|') && i + 1 < rawLines.length && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(rawLines[i + 1] ?? '')) {
       flush();
       const table: string[] = [line, rawLines[i + 1]!];
       i += 2;
@@ -957,7 +892,9 @@ function splitBlocks(md: string): LogicalBlock[] {
         table.push(rawLines[i]!);
         i += 1;
       }
-      blocks.push({ kind: 'table', lines: table });
+      const headerRow = rawLines[i]?.trim() !== NO_TABLE_HEADER;
+      if (!headerRow) i++;
+      blocks.push({ kind: 'table', indent, lines: table, headerRow });
       continue;
     }
     cur.push(line);
@@ -968,10 +905,21 @@ function splitBlocks(md: string): LogicalBlock[] {
 }
 
 /** Parse a Markdown pipe-delimited table into a `table` block. */
-function parseTable(lines: string[]): ParsedBlock {
+function parseTable(lines: string[], headerRow: boolean): ParsedBlock {
   const parseRow = (raw: string): string[] => {
     const trimmed = raw.trim().replace(/^\|/, '').replace(/\|$/, '');
-    return trimmed.split('|').map((c) => c.trim());
+    const cells: string[] = [];
+    let cell = '';
+    for (let i = 0; i < trimmed.length; i++) {
+      const char = trimmed[i]!;
+      if (char === '\\' && i + 1 < trimmed.length) cell += char + trimmed[++i];
+      else if (char === '|') {
+        cells.push(cell.trim());
+        cell = '';
+      } else cell += char;
+    }
+    cells.push(cell.trim());
+    return cells;
   };
   const header = parseRow(lines[0] ?? '');
   const body = lines.slice(2).map((l) => parseRow(l));
@@ -988,16 +936,16 @@ function parseTable(lines: string[]): ParsedBlock {
   }
   return {
     type: 'table',
-    attrs: { cells, rows, cols, headerRow: true, colWidths: [] } as Attrs,
+    attrs: { cells, rows, cols, headerRow, colWidths: [] } as Attrs,
   };
 }
 
 function unescapeMdCell(s: string): string {
-  return s.replace(/<br>/gi, '\n').replace(/\\\|/g, '|').replace(/\\\\/g, '\\');
+  return s.replace(/<br>/gi, '\n').replace(/\\([\\|])/g, '$1');
 }
 
 /** Parse a Markdown string straight into a normalized document state. */
-function markdownToDoc(md: string): DocState {
+function markdownToDoc(md: string, registries: EditorRegistries): DocState {
   const items: { indent: number; block: ParsedBlock }[] = [];
   const blankLines: string[] = [];
 
@@ -1019,7 +967,7 @@ function markdownToDoc(md: string): DocState {
     if (group.kind !== 'lines') appendEmptyParagraphs(true);
     if (group.kind === 'fence') {
       items.push({
-        indent: 0,
+        indent: group.indent,
         block: {
           type: 'codeBlock',
           attrs: group.lang ? { language: group.lang } : undefined,
@@ -1029,12 +977,12 @@ function markdownToDoc(md: string): DocState {
       continue;
     }
     if (group.kind === 'table') {
-      items.push({ indent: 0, block: parseTable(group.lines) });
+      items.push({ indent: group.indent, block: parseTable(group.lines, group.headerRow) });
       continue;
     }
     if (group.kind === 'math') {
       items.push({
-        indent: 0,
+        indent: group.indent,
         block: {
           type: 'equation',
           attrs: { expression: group.body.join('\n') },
@@ -1051,7 +999,7 @@ function markdownToDoc(md: string): DocState {
         continue;
       }
       const indent = line.length - line.trimStart().length;
-      const block = parseLine(line.trim());
+      const block = registries.deserializers.parseMarkdownLine(line.trim()) ?? parseLine(line.trim());
       if (!block) continue;
       const blankBefore = blankLines.length > 0;
       appendEmptyParagraphs(true);

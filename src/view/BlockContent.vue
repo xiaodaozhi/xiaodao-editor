@@ -48,7 +48,7 @@
 
 <script setup lang="ts">
 import { ref, watch, onMounted, shallowRef } from 'vue';
-import type { Block, BlockId, InlineSeq } from '../core/types';
+import type { Block, InlineSeq } from '../core/types';
 import { inlineText, splitInline } from '../core/types';
 import { caretSelection } from '../core/selection/Selection';
 import { useEditor, useBeginImageUpload, useEditable } from './context';
@@ -61,7 +61,11 @@ import {
   MARK_SELECTOR,
 } from './inlineDom';
 import { parseClipboard, parseCodeClipboard } from './clipboard';
-import { srcToFile } from './imageUpload';
+import { imageUploadsFor } from './imageUpload';
+import { createTransaction } from '../core/state/Transaction';
+import { applySteps } from '../core/state/Step';
+import { parentOf, indexOf, depthOf } from '../core/state/store';
+import type { ParsedBlock } from './clipboard';
 import { autoLinkInlineSeq, looksLikeUrl, normalizeUrl, sanitizeUrl } from './urlUtils';
 
 const props = defineProps<{
@@ -493,7 +497,7 @@ function collectImageFilesFromClipboard(data: DataTransfer): File[] {
   return files;
 }
 
-async function onPaste(event: ClipboardEvent): Promise<void> {
+function onPaste(event: ClipboardEvent): void {
   // Read-only: no pasting: preventDefault also stops any default browser
   // paste behavior on the (non-editable) element.
   if (!editable.value) {
@@ -503,359 +507,134 @@ async function onPaste(event: ClipboardEvent): Promise<void> {
   const data = event.clipboardData;
   if (!data) return;
 
+  const state = editor.getState();
+  let doc = state.doc;
+  let current = doc.blocks.get(props.block.id);
+  if (!current) return;
+  let offsets = readSelectionOffsets();
+  const builder = createTransaction().setMeta({ source: 'clipboard' });
+  const selection = state.selection;
+  if (selection.kind === 'text' && selection.anchor.blockId !== selection.focus.blockId) {
+    // Compose the normal range deletion with the insertion as a single history entry.
+    const remove = editor.registries.commands.get('backspace');
+    const deleted = remove?.run(undefined)(state, (tr) => {
+      const caret = tr.selectionAfter;
+      if (caret?.kind !== 'caret') return;
+      builder.appendSteps(tr.steps);
+      doc = applySteps(doc, tr.steps).doc;
+      current = doc.blocks.get(caret.blockId);
+      offsets = [caret.offset, caret.offset];
+    });
+    if (!deleted || !current) return;
+  }
   // Priority 1: image files in clipboard: take these FIRST, because a
   // screenshot paste has BOTH an image/file and an html/text representation
   // (e.g. `<img src="blob:...">`). We prefer the File because it lets the
   // upload pipeline handle it end-to-end (including the optional upload
   // handler from `createImageExtension({ upload })`).
-  if (beginImageUpload) {
-    const imageFiles = collectImageFilesFromClipboard(data);
-    if (imageFiles.length > 0) {
-      event.preventDefault();
-      // Insert images sequentially: each subsequent image is placed AFTER
-      // the previous image block so the insertion order matches the paste
-      // order.
-      let lastBlockId: BlockId | null = props.block.id;
-      for (let i = 0; i < imageFiles.length; i++) {
-        const file = imageFiles[i]!;
-        const bid = await beginImageUpload(file, {
-          relativeToBlockId: lastBlockId,
-          // For the first file, try to convert an empty paragraph in-place;
-          // afterwards always insert after the last produced block.
-          convertIfEmpty: i === 0,
-          position: 'after',
-        });
-        if (bid) lastBlockId = bid;
-      }
-      return;
-    }
-  }
-
+  const files = beginImageUpload ? collectImageFilesFromClipboard(data) : [];
   const html = data.getData('text/html');
   const plainText = data.getData('text/plain');
-  const blocks = props.block.type === 'codeBlock'
-    ? parseCodeClipboard(html, plainText)
-    : parseClipboard(html || null, plainText || null);
+  const blocks: ParsedBlock[] = files.length
+    ? files.map(() => ({ type: 'image', attrs: {}, content: [] }))
+    : current.type === 'codeBlock'
+      ? parseCodeClipboard(html, plainText)
+      : parseClipboard(html || null, plainText || null);
   if (blocks.length === 0) return;
 
-  // Check whether the parsed content contains any image blocks (from
-  // <img> tags in pasted rich HTML). If so, we need a different insertion
-  // strategy: text blocks are inserted normally, but image blocks are
-  // converted to File objects (via fetch for URLs, direct parse for
-  // data:/blob: URIs) and uploaded through the normal upload pipeline.
-  const hasImageBlocks = blocks.some((b) => b.type === 'image');
-
   // Get current selection offsets within this block (fallback to end).
-  const offsets = readSelectionOffsets();
-  const fullLen = inlineText(props.block.content).length;
+  const fullLen = inlineText(current.content).length;
   const lo = offsets ? offsets[0] : fullLen;
   const hi = offsets ? offsets[1] : fullLen;
-  const [before] = splitInline(props.block.content, lo);
-  const [, after] = splitInline(props.block.content, hi);
+  const [before] = splitInline(current.content, lo);
+  const [, after] = splitInline(current.content, hi);
 
   // If current block disallows inline marks, strip marks from pasted content.
-  const schema = editor.registries.schema.get(props.block.type);
+  const schema = editor.registries.schema.get(current.type);
   const sanitize = (seq: InlineSeq): InlineSeq =>
     schema.inlineMarks ? seq : seq.map((n) => ({ type: 'text' as const, text: n.text }));
 
-  // --- Text-only paste (no images) → existing fast path ---
-  if (!hasImageBlocks) {
-    if (blocks.length === 1) {
-      const pastedContent = sanitize(blocks[0]!.content);
-
-      // Auto-link: if there's a selection (lo < hi) and the pasted content
-      // is a single plain-text run that looks like a URL, apply a link mark
-      // to the SELECTED TEXT (not replace it) using the pasted URL as href.
-      if (
-        schema.inlineMarks
-        && lo < hi
-        && pastedContent.length === 1
-        && pastedContent[0]!.type === 'text'
-        && !pastedContent[0]!.marks
-      ) {
-        const pastedText = pastedContent[0]!.text;
-        if (looksLikeUrl(pastedText)) {
-          const normalized = normalizeUrl(pastedText);
-          const safe = sanitizeUrl(normalized);
-          if (safe) {
-            editor.commands.setLink?.({
-              id: props.block.id,
-              href: safe,
-              from: lo,
-              to: hi,
-            });
-            return;
-          }
+  if (blocks.length === 1 && (blocks[0]!.type === 'paragraph' || blocks[0]!.type === current.type)) {
+    const pastedContent = sanitize(blocks[0]!.content);
+    // Auto-link: if there's a selection (lo < hi) and the pasted content
+    // is a single plain-text run that looks like a URL, apply a link mark
+    // to the SELECTED TEXT (not replace it) using the pasted URL as href.
+    if (
+      schema.inlineMarks
+      && lo < hi
+      && pastedContent.length === 1
+      && pastedContent[0]!.type === 'text'
+      && !pastedContent[0]!.marks
+    ) {
+      const pastedText = pastedContent[0]!.text;
+      if (looksLikeUrl(pastedText)) {
+        const normalized = normalizeUrl(pastedText);
+        const safe = sanitizeUrl(normalized);
+        if (safe) {
+          editor.commands.setLink?.({
+            id: current.id,
+            href: safe,
+            from: lo,
+            to: hi,
+          });
+          return;
         }
       }
-
-      const newContent = [...before, ...pastedContent, ...after];
-      // Auto-link URLs in the pasted content.
-      const linkedContent = schema.inlineMarks ? autoLinkInlineSeq(newContent) : newContent;
-      const beforeChars = inlineText(before).length;
-      const pastedChars = inlineText(pastedContent).length;
-      const caretOffset = beforeChars + pastedChars;
-      editor.commands.setText?.({
-        id: props.block.id,
-        content: linkedContent,
-        selectionAfter: caretSelection(props.block.id, caretOffset),
-      });
-      return;
     }
 
-    // Multi-line: first line → current block, remaining → new blocks.
-    const firstContent = [...before, ...sanitize(blocks[0]!.content)];
-    editor.commands.setText?.({ id: props.block.id, content: firstContent });
-
-    let prevId = props.block.id;
-    for (let i = 1; i < blocks.length; i++) {
-      const b = blocks[i]!;
-      const isLast = i === blocks.length - 1;
-      const sanitized = sanitize(b.content);
-      const content = isLast
-        ? [...sanitized, ...after]
-        : sanitized;
-
-      const coercedAttrs = editor.registries.schema.coerceAttrsFor(
-        b.type,
-        b.attrs,
-      );
-
-      editor.commands.insertBlock?.({
-        after: prevId,
-        type: b.type,
-        attrs: coercedAttrs,
-        content,
-      });
-
-      const state = editor.getState();
-      if (state.selection.kind === 'caret') {
-        prevId = state.selection.blockId;
-      }
-
-      if (isLast) {
-        const pastedChars = inlineText(sanitized).length;
-        const targetOffset = after.length > 0
-          ? pastedChars
-          : inlineText(content).length;
-        editor.commands.setSelection?.({
-          selection: caretSelection(prevId, targetOffset),
-        });
-      }
-    }
+    const newContent = [...before, ...pastedContent, ...after];
+    // Auto-link URLs in the pasted content.
+    const linkedContent = schema.inlineMarks ? autoLinkInlineSeq(newContent) : newContent;
+    const beforeChars = inlineText(before).length;
+    const pastedChars = inlineText(pastedContent).length;
+    const caretOffset = beforeChars + pastedChars;
+    editor.dispatch(builder.setText(current.id, linkedContent)
+      .setSelection(caretSelection(current.id, caretOffset)).build());
     return;
   }
 
-  // --- Mixed content (text + images) ---
-  //
-  // Strategy: process blocks in document order. The first TEXT block is
-  // merged into the current block (with [before]). Each subsequent block
-  // (text or image) is inserted after the previous one. The [after] text
-  // from the current block's selection is appended to the last TEXT block,
-  // or becomes a trailing paragraph if the last block is an image.
-  //
-  // Image blocks: the <img src="..."> value is converted to a File via
-  // srcToFile (fetch for http/blob URIs, base64-decode for data: URIs).
-  // The File is then handed to beginImageUpload, which runs it through
-  // the normal upload pipeline (the real handler from
-  // `createImageExtension({ upload })`, or the fallback mock).
-
-  if (!beginImageUpload) {
-    // No upload handler available: strip image blocks and treat as
-    // text-only paste (images are silently dropped).
-    const textOnly = blocks.filter((b) => b.type !== 'image');
-    if (textOnly.length === 0) return;
-    // Re-run with text-only blocks by recursively calling without images.
-    // Simplest: just insert text blocks using the multi-block path above.
-    // We do this by setting blocks to textOnly and falling through.
-    // (This is a rare edge case: typically beginImageUpload is always
-    // provided when image extension is active.)
-    blocks.splice(0, blocks.length, ...textOnly);
-    // Fall through to the text-only path by re-checking.
-    // But we already returned above for text-only... so just return here
-    // after inserting the first text block inline.
-    if (blocks.length === 1) {
-      const pastedContent = sanitize(blocks[0]!.content);
-      const newContent = [...before, ...pastedContent, ...after];
-      editor.commands.setText?.({
-        id: props.block.id,
-        content: newContent,
-        selectionAfter: caretSelection(props.block.id, inlineText(before).length + inlineText(pastedContent).length),
-      });
+  const parent = parentOf(doc, current.id);
+  let index = indexOf(doc, current.id) + 1;
+  const registry = editor.registries.schema;
+  const uploads = imageUploadsFor(editor);
+  const indent = depthOf(doc, current.id);
+  let endId = current.id;
+  let endOffset = 0;
+  let endIsText = true;
+  for (const [i, block] of blocks.entries()) {
+    const first = i === 0;
+    const last = i === blocks.length - 1;
+    const mergeFirst = first && (block.type === 'paragraph' || block.type === current.type);
+    const type = mergeFirst ? current.type : block.type;
+    endIsText = registry.hasText(type);
+    const content = registry.hasInlineMarks(type) ? block.content : block.content.map(({ text }) => ({ type: 'text' as const, text }));
+    const prefix = mergeFirst ? before : [];
+    const tail = last && endIsText ? after : [];
+    const inline = [...prefix, ...content, ...tail];
+    endOffset = inlineText(prefix).length + inlineText(content).length;
+    if (mergeFirst) {
+      builder.setText(current.id, inline);
+      continue;
     }
-    return;
-  }
-
-  // Separate the trailing [after] text: it will be appended to the last
-  // text block, or become its own paragraph if the last block is an image.
-  // Find the index of the last text block.
-  let lastTextIdx = -1;
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    if (blocks[i]!.type !== 'image') {
-      lastTextIdx = i;
-      break;
+    const attrs = registry.coerceAttrsFor(type, indent ? { ...block.attrs, indent } : block.attrs);
+    if (type === 'image' && beginImageUpload) {
+      const source = files[i] ?? block.attrs.src;
+      if (typeof source === 'string' || source instanceof File) uploads.preparePaste(attrs, source);
     }
-  }
-
-  // Process first block: it merges into the current block if it's text.
-  let prevId: BlockId | null = props.block.id;
-  const firstBlock = blocks[0]!;
-
-  if (firstBlock.type !== 'image') {
-    // First text block → merge into current block with [before].
-    const isFirstAlsoLast = lastTextIdx === 0;
-    const content = isFirstAlsoLast
-      ? [...before, ...sanitize(firstBlock.content), ...after]
-      : [...before, ...sanitize(firstBlock.content)];
-    editor.commands.setText?.({ id: props.block.id, content });
-    prevId = props.block.id;
-  } else {
-    // First block is an image.
-    const currentIsEmpty = before.length === 0 && after.length === 0;
-    const imgSrc = (firstBlock.attrs as { src: string }).src;
-    const imgAlt = (firstBlock.attrs as { alt?: string }).alt ?? '';
-    if (currentIsEmpty) {
-      // Current block is empty → replace it with the image block.
-      const file = await srcToFile(imgSrc, imgAlt || undefined);
-      if (file) {
-        const bid = await beginImageUpload(file, {
-          relativeToBlockId: prevId,
-          position: 'after',
-          convertIfEmpty: true,
-        });
-        if (bid) prevId = bid;
-      } else {
-        const coercedAttrs = editor.registries.schema.coerceAttrsFor(
-          firstBlock.type,
-          firstBlock.attrs,
-        );
-        editor.commands.replaceBlock?.({
-          id: props.block.id,
-          type: firstBlock.type,
-          attrs: coercedAttrs,
-        });
-        prevId = props.block.id;
-      }
+    if (first && !before.length && !current.children.length) {
+      builder.replaceBlock(current.id, type, attrs).setText(current.id, inline);
     } else {
-      // Current block has content → keep it, insert image after.
-      editor.commands.setText?.({ id: props.block.id, content: before });
-      const file = await srcToFile(imgSrc, imgAlt || undefined);
-      if (file) {
-        const bid = await beginImageUpload(file, {
-          relativeToBlockId: prevId,
-          position: 'after',
-          convertIfEmpty: false,
-        });
-        if (bid) prevId = bid;
-      } else {
-        const coercedAttrs = editor.registries.schema.coerceAttrsFor(
-          firstBlock.type,
-          firstBlock.attrs,
-        );
-        editor.commands.insertBlock?.({
-          after: prevId,
-          type: firstBlock.type,
-          attrs: coercedAttrs,
-          content: [],
-        });
-        const state = editor.getState();
-        if (state.selection.kind === 'caret') prevId = state.selection.blockId;
-      }
+      if (first) builder.setText(current.id, before);
+      endId = builder.insertBlock({ parent, index: index++, type, attrs, content: inline });
     }
   }
-
-  // Process remaining blocks (index 1..N).
-  for (let i = 1; i < blocks.length; i++) {
-    const b = blocks[i]!;
-    const isLastText = i === lastTextIdx;
-
-    if (b.type === 'image') {
-      const imgSrc = (b.attrs as { src: string }).src;
-      const imgAlt = (b.attrs as { alt?: string }).alt ?? '';
-      const file = await srcToFile(imgSrc, imgAlt || undefined);
-      if (file) {
-        const bid = await beginImageUpload(file, {
-          relativeToBlockId: prevId,
-          position: 'after',
-          convertIfEmpty: false,
-        });
-        if (bid) prevId = bid;
-      } else {
-        const coercedAttrs = editor.registries.schema.coerceAttrsFor(
-          b.type,
-          b.attrs,
-        );
-        editor.commands.insertBlock?.({
-          after: prevId,
-          type: b.type,
-          attrs: coercedAttrs,
-          content: [],
-        });
-        const state = editor.getState();
-        if (state.selection.kind === 'caret') prevId = state.selection.blockId;
-      }
-    } else {
-      // Text block → insertBlock.
-      const sanitized = sanitize(b.content);
-      const content = isLastText
-        ? [...sanitized, ...after]
-        : sanitized;
-
-      const coercedAttrs = editor.registries.schema.coerceAttrsFor(
-        b.type,
-        b.attrs,
-      );
-
-      editor.commands.insertBlock?.({
-        after: prevId!,
-        type: b.type,
-        attrs: coercedAttrs,
-        content,
-      });
-
-      const state = editor.getState();
-      if (state.selection.kind === 'caret') {
-        prevId = state.selection.blockId;
-      }
-
-      if (isLastText) {
-        const pastedChars = inlineText(sanitized).length;
-        const targetOffset = after.length > 0
-          ? pastedChars
-          : inlineText(content).length;
-        editor.commands.setSelection?.({
-          selection: caretSelection(prevId!, targetOffset),
-        });
-      }
-    }
+  if (!endIsText && after.length) {
+    endId = builder.insertBlock({ parent, index, type: current.type, attrs: current.attrs, content: after });
+    endOffset = 0;
+    endIsText = true;
   }
-
-  // If the last block was an image (no trailing text block), insert [after]
-  // as a new paragraph so the user can continue typing.
-  if (lastTextIdx === -1 && after.length > 0) {
-    editor.commands.insertBlock?.({
-      after: prevId!,
-      type: 'paragraph' as const,
-      attrs: {},
-      content: after,
-    });
-    const state = editor.getState();
-    if (state.selection.kind === 'caret') {
-      prevId = state.selection.blockId;
-      editor.commands.setSelection?.({
-        selection: caretSelection(prevId, inlineText(after).length),
-      });
-    }
-  } else if (lastTextIdx === -1 && (before.length > 0 || after.length > 0)) {
-    // No after text and last block was image, but current block had
-    // content → insert empty paragraph so user can continue typing.
-    editor.commands.insertBlock?.({
-      after: prevId!,
-      type: 'paragraph' as const,
-      attrs: {},
-      content: [],
-    });
-  }
+  builder.setSelection(endIsText ? caretSelection(endId, endOffset) : { kind: 'blocks', blockIds: [endId] });
+  editor.dispatch(builder.build());
 }
 
 // --- Focus tracking ----------------------------------------------------

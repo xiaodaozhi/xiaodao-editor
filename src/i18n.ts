@@ -135,8 +135,9 @@ const zhCN: Dict = {
   'verticalAlign.bottom': '底端对齐',
   'hoverToolbar.verticalAlignBtnTitle': '垂直对齐',
   // Clipboard + move block actions (grip menu bottom)
-  'action.duplicate': '复制',
-  'action.copy': '拷贝',
+  'action.duplicate': '创建副本',
+  'action.copy': '复制到剪贴板',
+  'clipboard.writeFailed': '未能写入剪贴板',
   'action.cut': '剪切',
   'action.moveUp': '上移',
   'action.moveDown': '下移',
@@ -351,7 +352,8 @@ const enUS: Dict = {
   'hoverToolbar.verticalAlignBtnTitle': 'Vertical align',
   // Actions
   'action.duplicate': 'Duplicate',
-  'action.copy': 'Copy',
+  'action.copy': 'Copy to clipboard',
+  'clipboard.writeFailed': 'Could not write to the clipboard',
   'action.cut': 'Cut',
   'action.moveUp': 'Move up',
   'action.moveDown': 'Move down',
@@ -495,9 +497,10 @@ export interface I18nBundle {
 export const localeKey: InjectionKey<Ref<Locale>> = Symbol('be-locale');
 export const themeKey: InjectionKey<Ref<Theme>> = Symbol('be-theme');
 
-export function provideI18n(locale: Ref<Locale>, theme: Ref<Theme>): void {
+export function provideI18n(locale: Ref<Locale>, theme: Ref<Theme>): I18nBundle {
   provide(localeKey, locale);
   provide(themeKey, theme);
+  return makeBundle(locale, theme);
 }
 
 /**
@@ -513,6 +516,10 @@ export function useI18n(): I18nBundle {
   const localeRef = inject(localeKey, ref<Locale>('zh-CN'));
   const themeRef = inject(themeKey, ref<Theme>('light'));
 
+  return makeBundle(localeRef, themeRef);
+}
+
+function makeBundle(localeRef: Ref<Locale>, themeRef: Ref<Theme>): I18nBundle {
   return {
     get locale() { return localeRef.value; },
     get theme() { return themeRef.value; },

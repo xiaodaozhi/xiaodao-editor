@@ -104,3 +104,54 @@ describe('Markdown empty paragraphs', () => {
     editor.destroy();
   });
 });
+
+describe('Markdown round trips', () => {
+  it('keeps table dimensions, header state, escaped pipes and backslashes', () => {
+    const row = ['A|B', 'C\\|D'].map(text => ({ content: [{ type: 'text', text }] }));
+    for (const headerRow of [true, false]) {
+      const e = new Editor({ extensions: [], initialData: { blocks: [{
+        type: 'table', attrs: { rows: 2, cols: 2, headerRow, cells: [row, row] },
+      }] } });
+      const md = e.toMarkdown();
+      e.setDocFromMarkdown(md);
+      const attrs = e.toData().blocks[0]!.attrs!;
+      expect(attrs).toMatchObject({ rows: 2, cols: 2, headerRow });
+      expect(e.toMarkdown()).toBe(md);
+      expect(attrs.cells).toMatchObject([row, row]);
+      e.destroy();
+    }
+  });
+
+  it('preserves shorter fence lines inside longer fenced code', () => {
+    const fence = String.fromCharCode(96);
+    const text = ['before', fence.repeat(3), fence.repeat(5), 'after'].join('\n');
+    const e = new Editor({ extensions: [], initialData: { blocks: [{
+      type: 'codeBlock', attrs: { language: 'md' }, content: [{ type: 'text', text }],
+    }] } });
+    const md = e.toMarkdown();
+    expect(md.startsWith(fence.repeat(6) + 'md')).toBe(true);
+    e.setDocFromMarkdown(md);
+    expect(e.toData().blocks).toMatchObject([{ type: 'codeBlock', content: [{ text }] }]);
+    e.destroy();
+  });
+
+  it('restores nested fenced code and its original whitespace', () => {
+    const fence = String.fromCharCode(96).repeat(3);
+    const md = ['parent', '  ' + fence + 'js', '    code', '  ' + fence].join('\n');
+    const e = new Editor({ extensions: [], initialData: md });
+    const child = e.toData().blocks[0]?.children?.[0];
+    expect(child).toMatchObject({ type: 'codeBlock', content: [{ text: '  code' }] });
+    expect(e.toMarkdown()).toBe(md);
+    e.destroy();
+  });
+
+  it('uses both extension hooks through the public Markdown entry points', () => {
+    const e = new Editor({ extensions: [{ name: 'widget', schema: { type: 'widget', content: 'none' },
+      serialize: { toMarkdown: () => '%widget%' },
+      deserialize: { fromMarkdown: line => line === '%widget%' ? { type: 'widget' } : null },
+    }], initialData: '%widget%' });
+    expect(e.toData().blocks[0]?.type).toBe('widget');
+    expect(e.toMarkdown()).toBe('%widget%');
+    e.destroy();
+  });
+});

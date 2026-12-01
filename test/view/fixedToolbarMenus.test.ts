@@ -22,6 +22,7 @@ it.each([
     let anchor = new DOMRect(100, 160, 36, 36);
     vi.spyOn(trigger.element, 'getBoundingClientRect').mockImplementation(() => anchor);
     await trigger.trigger('mousedown');
+    await trigger.trigger('click');
 
     const menu = document.body.querySelector<HTMLElement>(popup)!;
     await vi.waitFor(() => expect(menu.style.top).toBe(`${anchor.bottom + gap}px`));

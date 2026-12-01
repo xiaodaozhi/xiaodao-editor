@@ -130,7 +130,7 @@
 import { computed, ref, inject, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import type { SlashCommand } from '../../core/command/SlashCommand';
 import { useEditor, fixedToolbarBottomKey } from '../context';
-import { onPopupViewportChange, placeBelow, popupViewport } from './popup';
+import { fixedBottomInset, onPopupViewportChange, placeBelow } from './popup';
 import { useMenuScroll } from './useMenuScroll';
 import { useMenuDismiss } from './useMenuDismiss';
 import SafeHtml from './SafeHtml.vue';
@@ -358,8 +358,7 @@ const menuStyle = computed(() => {
     // Anchor the menu's bottom edge to `position.bottom` so any change in
     // height (search narrowing, scroll buttons appearing/disappearing)
     // expands or shrinks the menu UPWARD instead of down.
-    const viewportH = popupViewport().bottom;
-    base.bottom = `${Math.max(0, viewportH - position.value.bottom)}px`;
+    base.bottom = `${fixedBottomInset(position.value.bottom)}px`;
     base.top = 'auto';
   } else {
     base.top = `${position.value.top}px`;

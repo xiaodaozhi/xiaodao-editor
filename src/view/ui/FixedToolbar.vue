@@ -44,7 +44,9 @@
         :disabled="!activeBlockId"
         :title="t('handle.plus.title')"
         :aria-label="t('handle.plus.ariaLabel')"
-        @mousedown.prevent.stop="onPlusClick"
+        type="button"
+        @mousedown.prevent.stop
+        @click.stop="onPlusClick"
         @touchstart.stop
       >
         <svg
@@ -68,7 +70,9 @@
         :disabled="!activeBlockId"
         :title="t('handle.grip.title')"
         :aria-label="t('handle.grip.ariaLabel')"
-        @mousedown.prevent.stop="onHandleClick"
+        type="button"
+        @mousedown.prevent.stop
+        @click.stop="onHandleClick"
         @touchstart.stop
       >
         <svg

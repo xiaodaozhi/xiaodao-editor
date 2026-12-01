@@ -38,6 +38,8 @@
     :class="[themeClass, { 'block-editor-dragging': draggingBlockId !== null, 'is-mobile': isMobile }]"
     :style="editorStyle"
     :contenteditable="false"
+    @compositionstart.capture="composing = true"
+    @compositionend.capture="composing = false"
     @keydown="onKeyDown"
     @copy="onCopy"
     @cut="onCut"
@@ -45,6 +47,7 @@
     @dragleave="onFileDragLeave"
     @drop.prevent="onFileDrop"
   >
+    <div v-if="clipboardError" role="alert" class="clipboard-error">{{ i18n.t('clipboard.writeFailed') }}</div>
     <!-- Fixed action bar (always visible: plus/handle + contextual buttons).
          Position is auto-detected: top on desktop, bottom on mobile.
          Can be overridden via the `toolbarPosition` prop. Hidden entirely in
@@ -147,6 +150,7 @@
       :anchor-el="settingsMenu.anchorEl"
       :block-id="settingsMenu.blockId"
       :root-el="rootEl"
+      @clipboard-error="clipboardError = true"
       @close="closeSettingsMenu"
     />
     <!-- Ordered-list marker click menu -->
@@ -199,7 +203,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, shallowRef, computed, provide, onMounted, onBeforeUnmount, nextTick, reactive, watch, toRaw } from 'vue';
+import { ref, shallowRef, computed, getCurrentInstance, provide, onMounted, onBeforeUnmount, nextTick, reactive, watch, toRaw } from 'vue';
 import type { Extension } from '../core/extension/Extension';
 import type { DocumentData, BlockId, Block, InlineSeq, Anchor, Selection as EditorSelection } from '../core/types';
 import { inlineText, inlineFromString, splitInline } from '../core/types';
@@ -229,7 +233,7 @@ import { serializeCrossBlockSelection } from './clipboard';
 import { collectImageFilesFromDataTransfer } from './imageUpload';
 import { BuiltinExtensions } from '../extensions/builtin';
 import '../style.css';
-import { provideI18n, useI18n, normalizeLocale, normalizeTheme, type Theme, type Locale } from '../i18n';
+import { provideI18n, normalizeLocale, normalizeTheme, type Theme, type Locale } from '../i18n';
 
 type PlusMenuMode = 'slash' | 'insert';
 
@@ -325,7 +329,7 @@ const normalizedTheme = computed<Theme>(() => normalizeTheme(props.theme));
 // <Teleport> boundaries.
 const localeRef = ref<Locale>(normalizedLocale.value);
 const themeRef = ref<Theme>(normalizedTheme.value);
-provideI18n(localeRef, themeRef);
+const i18n = provideI18n(localeRef, themeRef);
 
 watch(
   [normalizedLocale, normalizedTheme],
@@ -335,8 +339,9 @@ watch(
   },
 );
 
-// Locally we read the bundle via the standard helper.
-const i18n = useI18n();
+const clipboardError = ref(false);
+const composing = ref(false);
+const instance = getCurrentInstance()!;
 
 const themeClass = computed<string>(() => `theme-${normalizedTheme.value}`);
 
@@ -581,12 +586,20 @@ let suppressSelectionSync = false;
 // (especially when a trailing <br> is present for pre-wrap rendering).
 let skipNextSelectionApply = false;
 
+const documentState = computed(() => state.value.doc);
+const itemCache = new WeakMap<Block, BlockRenderItem>();
 const renderItems = computed<readonly BlockRenderItem[]>(() => {
-  const doc = state.value.doc;
+  const doc = documentState.value;
   const items: BlockRenderItem[] = [];
   for (const id of doc.root) {
     const block = doc.blocks.get(id);
-    if (block) items.push({ id, block });
+    if (!block) continue;
+    let item = itemCache.get(block);
+    if (!item) {
+      item = { id, block };
+      itemCache.set(block, item);
+    }
+    items.push(item);
   }
   return items;
 });
@@ -1119,8 +1132,12 @@ const unsubscribe = editor.subscribe((update) => {
     // JSON. An injected instance is owned by the host, which listens via
     // `editor.onChange()` instead, so we stay silent there.
     if (ownsEditor) {
-      emit('change', editor.toData());
-      emit('change-markdown', editor.toMarkdown());
+      const listeners = instance.vnode.props;
+      if (listeners?.onChange || listeners?.onChangeOnce) emit('change', editor.toData());
+      if (listeners?.onChangeMarkdown || listeners?.onChangeMarkdownOnce
+        || listeners?.['onChange-markdown'] || listeners?.['onChange-markdownOnce']) {
+        emit('change-markdown', editor.toMarkdown());
+      }
     }
   }
   const sel = update.state.selection;
@@ -1222,8 +1239,11 @@ function syncSelectionFromDom(): void {
 }
 
 function onKeyDown(event: KeyboardEvent): void {
+  if (composing.value || event.isComposing || event.keyCode === 229) return;
   if (plusMenu.visible && plusMenuRef.value?.onKeyDown(event)) return;
   if (settingsMenu.visible && settingsMenuRef.value?.onKeyDown(event)) return;
+
+  if ((event.target as HTMLElement | null)?.closest('.fixed-toolbar')) return;
 
   // Read-only mode: block every key that would modify the document, but
   // leave read-only-safe keys untouched (copy / select-all / navigation /
@@ -2125,6 +2145,7 @@ async function onFileDrop(e: DragEvent): Promise<void> {
 }
 
 function onOpenSettingsMenu(blockId: BlockId, anchor: HTMLElement): void {
+  clipboardError.value = false;
   closePlusMenu();
   closeSettingsMenu();
   settingsMenu.visible = true;
@@ -3112,6 +3133,7 @@ function onScrollOrTouchClose(e: Event): void {
 // @keydown would never fire. We deliberately do NOT stopPropagation: an open
 // menu (e.g. settings) may also want to react to Escape and close itself.
 function onGlobalKeyDown(e: KeyboardEvent): void {
+  if (composing.value || e.isComposing || e.keyCode === 229) return;
   if (e.key !== 'Escape') return;
   const stateSel = editor.getState().selection;
   if (stateSel.kind === 'blocks' && stateSel.blockIds.length > 0) {

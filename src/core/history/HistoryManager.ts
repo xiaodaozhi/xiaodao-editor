@@ -53,7 +53,7 @@ export class HistoryManager {
    * so the user can undo them as one step.
    */
   beginGroup(): string {
-    const id = `g-${++this.groupCounter}`;
+    const id = this.currentGroup ?? `g-${++this.groupCounter}`;
     this.manualGroupStack.push(id);
     return id;
   }
@@ -61,6 +61,7 @@ export class HistoryManager {
   /** Close an explicit grouping scope opened by `beginGroup()`. */
   endGroup(): void {
     this.manualGroupStack.pop();
+    if (this.manualGroupStack.length) return;
     // Close any currently-open top entry that was opened by the manual group.
     const top = this.undoStack[this.undoStack.length - 1];
     if (top && top.open) top.open = false;
@@ -73,13 +74,13 @@ export class HistoryManager {
   }
 
   /** Record a transaction against the state that preceded it. */
-  record(tr: Transaction, prevSelection: Selection, prevDoc: DocState): void {
+  record(tr: Transaction, prevSelection: Selection, prevDoc: DocState, inverse?: Step[]): void {
     if (tr.meta.addToHistory === false) return;
     if (tr.steps.length === 0) return; // pure selection change: nothing to undo
 
     const item: HistoryItem = {
       original: tr.steps,
-      inverse: invertSteps(tr.steps, prevDoc),
+      inverse: inverse ?? invertSteps(tr.steps, prevDoc),
       selectionBefore: prevSelection,
     };
     // Manual group (if any) wins over the transaction-local group.
@@ -118,8 +119,8 @@ export class HistoryManager {
   }
 
   /** Build the transaction that undoes the last entry, or null if none. */
-  undo(): Transaction | null {
-    const entry = this.undoStack.pop();
+  undo(apply?: (tr: Transaction, commit: () => void) => void): Transaction | null {
+    const entry = this.undoStack[this.undoStack.length - 1];
     if (!entry) return null;
 
     // Apply inverses in reverse order (last transaction's inverse first).
@@ -130,18 +131,23 @@ export class HistoryManager {
     const selectionAfter = entry.trs[0]!.selectionBefore;
 
     // Push to redo; the entry remains "closed" on the redo side.
-    this.redoStack.push({ ...entry, open: false });
-
-    return createTransaction()
+    const tr = createTransaction()
       .setMeta({ addToHistory: false, source: 'undo' })
       .setSelection(selectionAfter)
       .appendSteps(steps)
       .build();
+    const commit = () => {
+      this.undoStack.pop();
+      this.redoStack.push({ ...entry, open: false });
+    };
+    if (apply) apply(tr, commit);
+    else commit();
+    return tr;
   }
 
   /** Build the transaction that redoes the last undone entry, or null if none. */
-  redo(): Transaction | null {
-    const entry = this.redoStack.pop();
+  redo(apply?: (tr: Transaction, commit: () => void) => void): Transaction | null {
+    const entry = this.redoStack[this.redoStack.length - 1];
     if (!entry) return null;
 
     // Re-apply originals in forward order.
@@ -149,12 +155,17 @@ export class HistoryManager {
     for (const item of entry.trs) steps.push(...item.original);
     const selectionAfter = entry.selectionAfter;
 
-    this.undoStack.push({ ...entry, open: false });
-
-    return createTransaction()
+    const tr = createTransaction()
       .setMeta({ addToHistory: false, source: 'redo' })
       .setSelection(selectionAfter)
       .appendSteps(steps)
       .build();
+    const commit = () => {
+      this.redoStack.pop();
+      this.undoStack.push({ ...entry, open: false });
+    };
+    if (apply) apply(tr, commit);
+    else commit();
+    return tr;
   }
 }

@@ -11,6 +11,7 @@
  */
 
 import type { EditorState } from '../state/EditorState';
+import type { ApplyResult } from '../state/Step';
 import type { Transaction } from '../state/Transaction';
 import type { EditorRegistries } from '../extension/Registry';
 
@@ -33,6 +34,7 @@ export interface PluginEditor {
   readonly registries: EditorRegistries;
   readonly commands: Record<string, (...args: unknown[]) => boolean>;
   getState(): EditorState;
+  dispatch(tr: Transaction): void;
   subscribe(listener: (update: { readonly state: EditorState }) => void): () => void;
   /**
    * Register a callable under a string key. `T` is inferred from the
@@ -80,11 +82,12 @@ export interface Plugin {
     nextDoc: EditorState['doc'],
     nextSelection: EditorState['selection'],
     ctx: PluginInitContext,
+    changes?: Pick<ApplyResult, 'changed' | 'removed'>,
   ): PluginState;
 
   onKeyDown?(event: KeyboardEvent, ctx: EventContext): boolean;
   onInput?(event: InputEvent, ctx: EventContext): boolean;
   onCompositionStart?(event: CompositionEvent, ctx: EventContext): void;
   onCompositionEnd?(event: CompositionEvent, ctx: EventContext): void;
-  onDestroy?(): void;
+  onDestroy?(ctx?: PluginInitContext): void;
 }

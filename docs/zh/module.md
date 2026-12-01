@@ -1206,7 +1206,7 @@ export const ImageExtension: Extension;
 // slash: [{ name: 'image', label: t('slash.image'), icon: ICON_IMAGE, command: insertImageBlock }]
 ```
 
-Image 渲染器(`ImageBlock`)渲染：一个 `<figure>`，内层是绝对定位的遮罩(上传中/错误时可见)叠在 `<img>` 上方，进度条 100–0%，错误时红色重试按钮。`fileId` attr 是可选的**外部存储标识**(S3 key、OSS object id 等)；`fileId` 的引用计数与 `onFileCleanup` 触发**完全由 `createImageExtension({ onFileCleanup })` 自带的 `image-upload` 插件**通过 `Editor.applyTransaction` 钩子持有；当一个 block 从文档中被删除/替换(事务 diff)且该 `fileId` 的引用从 ≥1 降到 0 时调用 `onFileCleanup(fileId)`，以便宿主应用删除存储对象。`<BlockEditor>` 不再维护这个计数，也不再有 `cleanup:image-file` 事件。
+Image 渲染器(`ImageBlock`)渲染：一个 `<figure>`，内层是绝对定位的遮罩(上传中/错误时可见)叠在 `<img>` 上方，进度条 100–0%，错误时红色重试按钮。`fileId` attr 是可选的**外部存储标识**(S3 key、OSS object id 等)；`fileId` 的引用计数与 `onFileCleanup` 触发**完全由 `createImageExtension({ onFileCleanup })` 自带的 `image-upload` 插件**通过 `Editor.applyTransaction` 钩子持有；当一个 block 从文档中被删除/替换(事务 diff)且该 `fileId` 的引用从 ≥1 降到 0 时调用 `onFileCleanup(fileId)`，供宿主安排延迟回收。撤销可能恢复引用，实际删除前须重新核对持久化引用。`<BlockEditor>` 不再维护这个计数，也不再有 `cleanup:image-file` 事件。
 
 **交互。** 导入 `vue`、`core/extension/Extension`、`core/types`、`view/context`(`useEditor`)、`view/BlockContent.vue`(用于可选 caption)、`view/imageUpload`(订阅瞬时状态 `imageUploadStore`)、`view/ui/icons`(`ICON_IMAGE`)和 `extensions/_commonAttrs`(`IMAGE_ATTRS`)。捆绑于 `builtin.ts`；默认 `BuiltinExtensions` 为 14 个扩展。上传路径：剪贴板文件 → 触发扩展方法 `Editor.getExtensionMethod('startImageUpload')`（由 `ImageExtension` 的 `image-upload` 插件 `init` 阶段注册）→ 流程：插入占位 `image` 块 → 创建 `tempSrc` → 进度 tick → resolve 写入真实 `src`/`fileId`/`alt` 或 reject 保留 `tempSrc` + 缓存 `File` 支持重试。
 

@@ -1,17 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-  Editor,
+  Editor, createTransaction,
   createImageExtension,
   type UploadImageHandler,
   type DocumentData,
 } from '@/index';
 import { BuiltinExtensions } from '@/extensions/builtin';
 import { START_IMAGE_UPLOAD_METHOD, CANCEL_IMAGE_UPLOAD_COMMAND } from '@/extensions/Image';
-import {
-  setUploadState,
-  getUploadState,
-  hasUploadRequestHandler,
-} from '@/view/imageUpload';
+import { imageUploadsFor } from '@/view/imageUpload';
 
 /**
  * Tests for `createImageExtension({ upload, onFileCleanup })`.
@@ -92,8 +88,6 @@ function seedDoc(blocks: Array<{ type: string; attrs: Record<string, unknown> }>
 
 describe('upload handler side-channel registration', () => {
   it('registers a handler once the editor is built and clears it on destroy', () => {
-    expect(hasUploadRequestHandler()).toBe(false);
-
     const upload: UploadImageHandler = async () => ({
       url: 'https://example.test/x.png',
       width: 100,
@@ -101,10 +95,10 @@ describe('upload handler side-channel registration', () => {
     });
 
     const editor = newEditor(upload, () => {});
-    expect(hasUploadRequestHandler()).toBe(true);
+    expect(imageUploadsFor(editor).handler).toBe(upload);
 
     editor.destroy();
-    expect(hasUploadRequestHandler()).toBe(false);
+    expect(imageUploadsFor(editor).handler).toBeNull();
   });
 });
 
@@ -222,12 +216,12 @@ describe('cancelImageUpload synchronous command', () => {
     const editor = newEditor(async () => ({ url: '', width: 0, height: 0 }));
 
     const fakeBid = 'fake-bid-1';
-    setUploadState(fakeBid, {
+    imageUploadsFor(editor).set(fakeBid, {
       status: 'pending',
       progress: 0.5,
       controller: new AbortController(),
     });
-    expect(getUploadState(fakeBid)).not.toBeNull();
+    expect(imageUploadsFor(editor).get(fakeBid)).not.toBeNull();
 
     const dispatcher = editor.commands as unknown as Record<
       string,
@@ -235,8 +229,65 @@ describe('cancelImageUpload synchronous command', () => {
     >;
     const ok = dispatcher[CANCEL_IMAGE_UPLOAD_COMMAND]?.({ blockId: fakeBid });
     expect(ok).toBe(true);
-    expect(getUploadState(fakeBid)).toBeNull();
+    expect(imageUploadsFor(editor).get(fakeBid)).toBeNull();
 
+    editor.destroy();
+  });
+});
+
+describe('isolated image sessions', () => {
+  type Start = (source: File, opts?: { relativeToBlockId: string }) => Promise<string | null>;
+  it('routes uploads to their own editor even for identical block IDs', async () => {
+    const uploadA = vi.fn(async () => ({ url: 'a.png' }));
+    const uploadB = vi.fn(async () => ({ url: 'b.png' }));
+    const a = newEditor(uploadA), b = newEditor(uploadB);
+    const doc = { blocks: [{ type: 'paragraph', id: 'same' }] };
+    a.setDocument(doc);
+    b.setDocument(doc);
+    const file = new File(['sample'], 'sample.png', { type: 'image/png' });
+    const startA = a.getExtensionMethod<Start>(START_IMAGE_UPLOAD_METHOD)!;
+    await startA(file);
+    expect(uploadA).toHaveBeenCalledOnce();
+    expect(uploadB).not.toHaveBeenCalled();
+    expect(a.getState().doc.blocks.get('same')?.attrs.src).toBe('a.png');
+    a.destroy();
+    await b.getExtensionMethod<Start>(START_IMAGE_UPLOAD_METHOD)!(file);
+    expect(b.getState().doc.blocks.get('same')?.attrs.src).toBe('b.png');
+    b.destroy();
+  });
+
+  it('settles cancelled uploads and ignores late completion after document replacement', async () => {
+    const completion = deferred<{ url: string }>();
+    const upload = vi.fn(() => completion.promise);
+    const editor = newEditor(upload);
+    editor.setDocument({ blocks: [{ id: 'same', type: 'paragraph' }] });
+    const file = new File(['sample'], 'sample.png', { type: 'image/png' });
+    const task = editor.getExtensionMethod<Start>(START_IMAGE_UPLOAD_METHOD)!(file);
+    const signal = imageUploadsFor(editor).get('same')!.controller!.signal;
+    editor.setDocument({ blocks: [{ id: 'same', type: 'image', attrs: { src: 'new.png' } }] });
+    expect(signal.aborted).toBe(true);
+    await task;
+    completion.resolve({ url: 'stale.png' });
+    await completion.promise;
+    expect(editor.getState().doc.blocks.get('same')?.attrs.src).toBe('new.png');
+    editor.destroy();
+  });
+
+  it('redo reuses a completed pasted upload without uploading or adding another undo level', async () => {
+    const upload = vi.fn(async () => ({ url: 'saved.png', fileId: 42 }));
+    const editor = newEditor(upload);
+    const tr = createTransaction();
+    const attrs = { src: '' };
+    imageUploadsFor(editor).preparePaste(attrs, new File(['x'], 'x.png', { type: 'image/png' }));
+    const id = tr.insertBlock({ type: 'image', parent: null, index: 1, attrs });
+    editor.dispatch(tr.build());
+    await vi.waitFor(() => expect(editor.getState().doc.blocks.get(id)?.attrs.src).toBe('saved.png'));
+    editor.undo();
+    expect(editor.getState().doc.blocks.has(id)).toBe(false);
+    expect(editor.canUndo()).toBe(false);
+    editor.redo();
+    await vi.waitFor(() => expect(editor.getState().doc.blocks.get(id)?.attrs.fileId).toBe(42));
+    expect(upload).toHaveBeenCalledOnce();
     editor.destroy();
   });
 });

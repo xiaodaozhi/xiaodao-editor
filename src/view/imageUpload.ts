@@ -1,39 +1,7 @@
-/**
- * Image upload state management.
- *
- * IMPORTANT DESIGN NOTE:
- * Upload status (pending / progress / error) is NEVER stored in the
- * document attrs. The document model only carries the FINAL image URL.
- * This module owns a side-channel Map<BlockId, UploadState> that the
- * renderer reads for live UI feedback. When a document is reloaded from
- * persistence the transient upload map is empty by construction, so
- * "in-progress", "blob:" or "error" state can never leak into the
- * saved document.
- *
- * Upload flow:
- *   1. Caller (paste / drop / slash / file picker) calls `beginUpload`
- *      with a File and a target block placement hint (afterId / insertAtEnd).
- *   2. `beginUpload` inserts an image block with a PLACEHOLDER src
- *      (empty string) via a normal transaction: so undo/redo can
- *      remove the *block itself*. It records the upload in the
- *      transient map as { status: 'pending', progress: 0 }.
- *   3. `beginUpload` runs the actual upload via the registered handler
- *      (`registerUploadRequestHandler`). The real handler is supplied by
- *      `ImageExtension.createImageExtension({ upload })` (consumer-side);
- *      the default fallback is a mock that returns a blob URL.
- *   4. On progress: update the transient map → renderer re-renders.
- *   5. On success: dispatch a setAttrs transaction setting `src` to the
- *      FINAL URL, clear the transient entry.
- *   6. On error: mark transient entry as 'error' with error.message.
- *      User can click "Retry" → we re-run step 3.
- *   7. If the block is removed (undo / delete / etc.) the transient entry
- *      is cleaned up by the `image-upload` plugin's `applyTransaction`
- *      hook in `extensions/Image.ts`. The same hook tracks fileId
- *      reference counts and invokes `createImageExtension({ onFileCleanup })`
- *      when the last referencing block is removed.
- */
-
-import type { BlockId } from '../core/types';
+/** Image clipboard conversion and per-editor upload lifecycle. */
+import type { Attrs, BlockId } from '../core/types';
+import type { PluginEditor } from '../core/plugin/Plugin';
+import { createTransaction } from '../core/state/Transaction';
 
 export type UploadStatus = 'pending' | 'success' | 'error';
 
@@ -139,333 +107,151 @@ export type UploadProgress = (progress01: number) => void;
 //  UploadProgressFn is defined below. DO NOT re-declare it here to avoid
 //  TS2300 duplicate-identifier errors.
 
-// --- Transient state (NOT persisted) -------------------------------------
+type UploadListener = (id: BlockId, state: UploadState | null) => void;
 
-const uploadStates = new Map<BlockId, UploadState>();
-type StateChangeListener = (blockId: BlockId, state: UploadState | null) => void;
-const listeners = new Set<StateChangeListener>();
+/** Transient resources for one editor. The instance survives document replacement
+ * so mounted image components keep their subscriptions when a block ID is reused. */
+export class ImageUploads {
+  handler: UploadImageHandler | null = null;
+  private readonly states = new Map<BlockId, UploadState>();
+  private readonly listeners = new Set<UploadListener>();
+  private readonly previewUrls = new Set<string>();
 
-function notify(blockId: BlockId, state: UploadState | null): void {
-  for (const fn of listeners) fn(blockId, state);
-}
+  // History retains the original insertion attrs. Replaying them reuses a
+  // completed upload, or restarts one cancelled by undo, without another undo item.
+  private readonly restoring = new Map<BlockId, AbortController>();
+  private pasted = new WeakMap<Attrs, { source: File | string; result?: UploadResult }>();
 
-export function getUploadState(blockId: BlockId): UploadState | null {
-  return uploadStates.get(blockId) ?? null;
-}
-
-export function setUploadState(blockId: BlockId, state: UploadState | null): void {
-  if (state === null) {
-    if (uploadStates.has(blockId)) {
-      const prev = uploadStates.get(blockId);
-      if (prev?.tempPreviewUrl) URL.revokeObjectURL(prev.tempPreviewUrl);
-      // Abort any in-flight upload when the state is cleared (block removed,
-      // upload succeeded, editor unmounted, etc.).
-      if (prev?.controller) {
-        try {
-          prev.controller.abort();
-        } catch { /* ignore */ }
-      }
-      uploadStates.delete(blockId);
-      notify(blockId, null);
-    }
-  } else {
-    uploadStates.set(blockId, state);
-    notify(blockId, state);
+  preparePaste(attrs: Attrs, source: File | string): void {
+    this.pasted.set(attrs, { source });
   }
-}
 
-export function subscribeUploadState(fn: StateChangeListener): () => void {
-  listeners.add(fn);
-  return () => {
-    listeners.delete(fn);
-  };
-}
-
-/** Alias for subscribeUploadState (used by BlockEditor). */
-export const subscribeToUploadChanges = subscribeUploadState;
-
-/** Release any object URLs and wipe the transient map.
- *  Called by BlockEditor on destroy / document replacement. */
-export function resetAllUploadStates(): void {
-  for (const [, s] of uploadStates) {
-    if (s?.tempPreviewUrl) URL.revokeObjectURL(s.tempPreviewUrl);
-    if (s?.controller) {
+  resumePaste(editor: PluginEditor, id: BlockId, attrs: Attrs): void {
+    const job = this.pasted.get(attrs);
+    if (!job) return;
+    this.cancel(id);
+    const attempt = new AbortController();
+    this.restoring.set(id, attempt);
+    queueMicrotask(async () => {
       try {
-        s.controller.abort();
-      } catch { /* ignore */ }
-    }
-  }
-  uploadStates.clear();
-  // Notify all listeners for every previously-tracked block so they can
-  // unconditionally drop stale UI state.
-  for (const fn of listeners) fn('' as BlockId, null);
-}
-
-/** Alias for resetAllUploadStates. */
-export const clearAllUploadStates = resetAllUploadStates;
-
-/** Explicitly release all temp preview URLs (blob: object URLs). The upload
- *  state map is not cleared so UI error states are preserved. Called when the
- *  Editor unmounts in addition to resetAllUploadStates: double-clean is safe
- *  because URL.revokeObjectURL on a freed URL is a no-op. */
-const tempUrls = new Set<string>();
-export function revokeAllTempUrls(): void {
-  for (const url of tempUrls) {
-    try {
-      URL.revokeObjectURL(url);
-    } catch { /* ignore */ }
-  }
-  tempUrls.clear();
-}
-
-/** Wrap URL.createObjectURL and track in tempUrls so revokeAllTempUrls can
- *  release everything in one shot. */
-export function createTempObjectUrl(file: Blob): string {
-  const url = URL.createObjectURL(file);
-  tempUrls.add(url);
-  return url;
-}
-
-/** Clean up upload state for a set of removed blocks.
- *  Called by BlockEditor's document-change subscription. */
-export function cleanupRemovedBlockIds(removed: Iterable<BlockId>): void {
-  for (const id of removed) setUploadState(id, null);
-}
-
-/** Alias for cleanupRemovedBlockIds. */
-export function cleanupUploadState(removed: Iterable<BlockId>): void {
-  cleanupRemovedBlockIds(removed);
-}
-
-// --- Upload request dispatch (between this module and ImageExtension) ---
-//
-// The `ImageExtension` plugin registers a handler here at init time. That
-// handler:
-//   - Creates the image block via editor.commands (transactional)
-//   - Calls the consumer-supplied `upload` function (from
-//     `createImageExtension({ upload })`), forwarding progress and the
-//     AbortController
-//   - Falls back to `mockUpload` if no handler was provided
-//
-// This avoids a direct import cycle: this module knows nothing about
-// Vue, the Editor class, or any specific extension.
-
-export type UploadProgressFn = (progress01: number) => void;
-export interface UploadCallbacks {
-  readonly onProgress: UploadProgressFn;
-  readonly onSuccess: (result: UploadResult) => void;
-  readonly onError: (message: string) => void;
-}
-
-export type UploadRequestHandler = (
-  name: string,
-  file: File,
-  controller: AbortController,
-  callbacks: UploadCallbacks,
-) => void;
-
-let uploadRequestHandler: UploadRequestHandler | null = null;
-
-export function registerUploadRequestHandler(handler: UploadRequestHandler | null): void {
-  uploadRequestHandler = handler;
-}
-
-/** Alias used by BlockEditor.vue (shorter name). */
-export const registerUploadHandler = registerUploadRequestHandler;
-
-export function hasUploadRequestHandler(): boolean {
-  return uploadRequestHandler !== null;
-}
-
-export function dispatchUploadRequest(
-  name: string,
-  file: File,
-  controller: AbortController,
-  callbacks: UploadCallbacks,
-): void {
-  if (!uploadRequestHandler) {
-    // No one is listening → the block was inserted with empty src.
-    // Mark as error so the UI shows a sensible state.
-    callbacks.onError('Upload handler not registered');
-    return;
-  }
-  uploadRequestHandler(name, file, controller, callbacks);
-}
-
-// ---------------------------------------------------------------------------
-// Result type (used by beginUpload below)
-// ---------------------------------------------------------------------------
-
-type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
-
-// ---------------------------------------------------------------------------
-// Mock upload (default fallback in `createImageExtension` when no `upload`
-// option is supplied)
-// ---------------------------------------------------------------------------
-
-/**
- * Simulate an upload for demo / dev environments where no real server is
- * configured. Produces a blob: object URL in ~600 ms with fake progress.
- *
- * IMPORTANT: blob: object URLs are NOT serialisable across page reloads.
- * Consumers that intend to persist and reload documents MUST compose
- * `createImageExtension({ upload: ... })` with a real handler. This mock
- * exists purely so the editor still works
- * out of the box in demos and tests.
- */
-export function mockUpload(
-  file: File,
-  onProgress?: (progress01: number) => void,
-): Promise<UploadResult> {
-  return new Promise((resolve, reject) => {
-    const startMs = Date.now();
-    const totalMs = 500 + Math.min(2500, Math.round(file.size / 2000));
-    let cancelled = false;
-
-    const update = () => {
-      if (cancelled) return;
-      const elapsed = Date.now() - startMs;
-      const rawPct = Math.min(1, elapsed / totalMs);
-      // Ease-out fake progress for a more natural feel.
-      const eased = 1 - Math.pow(1 - rawPct, 2);
-      onProgress?.(eased);
-      if (rawPct < 1) {
-        requestAnimationFrame(update);
-      } else {
-        // Measure natural dims via an offscreen img + object URL.
-        const obj = createTempObjectUrl(file);
-        if (typeof document === 'undefined') {
-          resolve({ url: obj });
-          return;
-        }
-        const img = document.createElement('img');
-        let settled = false;
-        const finish = (w?: number, h?: number) => {
-          if (settled) return;
-          settled = true;
-          resolve({ url: obj, width: w, height: h });
-        };
-        img.onload = () => finish(img.naturalWidth || undefined, img.naturalHeight || undefined);
-        img.onerror = () => finish();
-        img.src = obj;
-        setTimeout(() => finish(), 5000); // safety
-      }
-    };
-    requestAnimationFrame(update);
-
-    // Safety: if the file is not an image, reject quickly.
-    if (!file.type.startsWith('image/')) {
-      cancelled = true;
-      setTimeout(() => reject(new Error('Not an image file')), 30);
-    }
-  });
-}
-
-// ---------------------------------------------------------------------------
-// `beginUpload`: the single entry-point used by BlockEditor to start a File
-// upload for an EXISTING image block.
-//
-// This wraps the callback-based dispatchUploadRequest into a Promise-based
-// API so call sites can simply `await beginUpload(blockId, file)` and get
-// a typed Result<UploadResult, string>.
-// ---------------------------------------------------------------------------
-
-export function beginUpload(
-  blockId: BlockId,
-  file: File,
-): Promise<Result<UploadResult, string>> {
-  return new Promise((resolve) => {
-    // 1. Create a temp preview URL and AbortController.
-    const tempUrl = createTempObjectUrl(file);
-    const controller = new AbortController();
-    setUploadState(blockId, {
-      status: 'pending',
-      progress: 0,
-      file,
-      tempPreviewUrl: tempUrl,
-      controller,
-    });
-
-    // 2. Measure natural dims synchronously-ish via an offscreen img so we
-    //    can hand dimensions back to the caller along with the final URL.
-    let measuredW: number | undefined;
-    let measuredH: number | undefined;
-    if (typeof document !== 'undefined') {
-      const probe = document.createElement('img');
-      let probeDone = false;
-      const finish = () => {
-        if (probeDone) return;
-        probeDone = true;
-        measuredW = probe.naturalWidth || undefined;
-        measuredH = probe.naturalHeight || undefined;
-      };
-      probe.onload = finish;
-      probe.onerror = finish;
-      probe.src = tempUrl;
-      setTimeout(finish, 4000);
-    }
-
-    // 3. Dispatch via the registered handler (external or mock-upstream).
-    //    If dispatchUploadRequest synchronously calls onError (e.g. "no handler
-    //    registered"), we still fall through to the same promise-settle path.
-    try {
-      dispatchUploadRequest(file.name, file, controller, {
-        onProgress: (p01) => {
-          const cur = getUploadState(blockId);
-          if (!cur) return;
-          const clamped = Math.max(0, Math.min(1, Number.isFinite(p01) ? p01 : 0));
-          setUploadState(blockId, { ...cur, progress: clamped });
-        },
-        onSuccess: (result) => {
-          const prev = getUploadState(blockId);
-          if (prev?.tempPreviewUrl && prev.tempPreviewUrl !== result.url) {
-            try {
-              URL.revokeObjectURL(prev.tempPreviewUrl);
-            } catch { /* ignore */ }
-            tempUrls.delete(prev.tempPreviewUrl);
+        if (attempt.signal.aborted || editor.getState().doc.blocks.get(id)?.attrs !== attrs) return;
+        const commit = (result: UploadResult) => {
+          const block = editor.getState().doc.blocks.get(id);
+          if (block?.type !== 'image' || this.pasted.get(attrs) !== job) return;
+          job.result = result;
+          const next = { ...block.attrs, src: result.url };
+          for (const key of ['width', 'height', 'alt', 'title', 'fileId'] as const) {
+            if (result[key] !== undefined) Object.assign(next, { [key]: result[key] });
           }
-          setUploadState(blockId, null);
-          resolve({
-            ok: true,
-            value: {
-              url: result.url,
-              width: result.width ?? measuredW,
-              height: result.height ?? measuredH,
-              alt: result.alt,
-              title: result.title,
-              fileId: result.fileId,
-            },
-          });
-        },
-        onError: (msg) => {
-          const prev = getUploadState(blockId);
-          // Keep tempPreviewUrl around on error so users can still see what
-          // the image would have been: it's cleaned up via setUploadState.
-          setUploadState(blockId, {
-            status: 'error',
-            progress: 0,
-            error: msg,
-            file: prev?.file ?? file,
-            tempPreviewUrl: prev?.tempPreviewUrl,
-          });
-          resolve({ ok: false, error: msg });
-        },
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setUploadState(blockId, {
-        status: 'error',
-        progress: 0,
-        error: msg,
-        file,
-        tempPreviewUrl: tempUrl,
-      });
-      resolve({ ok: false, error: msg });
+          editor.dispatch(createTransaction().setAttrs(id, next).addToHistory(false).build());
+        };
+        if (job.result) return commit(job.result);
+        const file = typeof job.source === 'string' ? await srcToFile(job.source, undefined, attempt.signal) : job.source;
+        if (!file || attempt.signal.aborted) return;
+        this.restoring.delete(id);
+        await this.upload(id, file, commit);
+      } finally {
+        if (this.restoring.get(id) === attempt) this.restoring.delete(id);
+      }
+    });
+  }
+
+  get(id: BlockId): UploadState | null {
+    return this.states.get(id) ?? null;
+  }
+
+  subscribe(listener: UploadListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  set(id: BlockId, state: UploadState | null): void {
+    if (state) this.states.set(id, state);
+    else this.states.delete(id);
+    for (const listener of this.listeners) listener(id, state);
+  }
+
+  cancel(id: BlockId): void {
+    this.restoring.get(id)?.abort();
+    this.restoring.delete(id);
+    const state = this.get(id);
+    if (!state) return;
+    state.controller?.abort();
+    if (state.tempPreviewUrl) URL.revokeObjectURL(state.tempPreviewUrl);
+    this.set(id, null);
+  }
+
+  reset(): void {
+    for (const id of this.restoring.keys()) this.cancel(id);
+    for (const id of this.states.keys()) this.cancel(id);
+    for (const url of this.previewUrls) URL.revokeObjectURL(url);
+    this.previewUrls.clear();
+    this.handler = null;
+    this.pasted = new WeakMap();
+  }
+
+  async upload(id: BlockId, file: File, commit: (result: UploadResult) => void): Promise<void> {
+    this.cancel(id);
+    const controller = new AbortController();
+    const preview = URL.createObjectURL(file);
+    const state: UploadState = { status: 'pending', progress: 0, file, controller, tempPreviewUrl: preview };
+    this.set(id, state);
+    const image = typeof document === 'undefined' ? null : document.createElement('img');
+    if (image) image.src = preview;
+    const progress = (percent: number) => {
+      if (controller.signal.aborted || this.get(id)?.controller !== controller) return;
+      this.set(id, { ...state, progress: Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0)) / 100 });
+    };
+    let onAbort: () => void = () => {};
+    const cancelled = new Promise<null>((resolve) => {
+      onAbort = () => resolve(null);
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      const request = this.handler
+        ? this.handler(file.name, file, controller, progress)
+        : previewUpload(file, preview, controller.signal, progress);
+      const result = await Promise.race([request, cancelled]);
+      if (!result || controller.signal.aborted) return;
+      if (result.url === preview) this.previewUrls.add(preview);
+      else URL.revokeObjectURL(preview);
+      this.set(id, null);
+      commit({ ...result, width: result.width ?? (image?.naturalWidth || undefined),
+        height: result.height ?? (image?.naturalHeight || undefined) });
+    } catch (error) {
+      if (!controller.signal.aborted) this.set(id, { ...state, status: 'error', error: String(error instanceof Error ? error.message : error) });
+    } finally {
+      controller.signal.removeEventListener('abort', onAbort);
     }
+  }
+}
+
+function previewUpload(file: File, url: string, signal: AbortSignal, progress: (percent: number) => void): Promise<UploadResult | null> {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith('image/')) return reject(new Error('Not an image file'));
+    const start = Date.now();
+    const duration = 500 + Math.min(2500, Math.round(file.size / 2000));
+    function update(): void {
+      if (signal.aborted) return resolve(null);
+      const fraction = Math.min(1, (Date.now() - start) / duration);
+      progress(100 * (1 - (1 - fraction) ** 2));
+      if (fraction < 1) setTimeout(update, 16);
+      else resolve({ url });
+    }
+    update();
   });
 }
 
-// ---------------------------------------------------------------------------
+const sessions = new WeakMap<object, ImageUploads>();
+export function imageUploadsFor(editor: object): ImageUploads {
+  let session = sessions.get(editor);
+  if (!session) {
+    session = new ImageUploads();
+    sessions.set(editor, session);
+  }
+  return session;
+}
+
 // srcToFile: convert an <img src="..."> value to a File for upload.
 // Supports data: URIs (base64), blob: URIs, and http(s):// URLs.
 // ---------------------------------------------------------------------------
@@ -483,6 +269,7 @@ export function beginUpload(
 export async function srcToFile(
   src: string,
   fallbackName?: string,
+  signal?: AbortSignal,
 ): Promise<File | null> {
   if (!src) return null;
 
@@ -494,7 +281,7 @@ export async function srcToFile(
 
     // 2. blob: URI: fetch the already-local blob.
     // 3. http(s):// URL: fetch the remote resource (may throw on CORS).
-    const response = await fetch(src);
+    const response = await fetch(src, { signal });
     if (!response.ok) return null;
     const blob = await response.blob();
     // Some servers return generic "application/octet-stream"; infer from URL.

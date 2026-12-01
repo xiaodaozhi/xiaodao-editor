@@ -1,6 +1,7 @@
 name: Publish
 
 on:
+  pull_request:
   push:
     tags:
       - 'v*'
@@ -9,7 +10,35 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
+  checks:
+    name: Editor checks
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm typecheck
+      - run: pnpm lint:check
+      - run: pnpm test
+
+      - run: pnpm build
+
   publish-npm:
+    if: github.event_name == 'push'
+    needs: checks
     name: Publish to npmjs.org
     runs-on: windows-latest
     permissions:
@@ -31,8 +60,6 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - run: pnpm typecheck
-      - run: pnpm lint:check
 
       - run: pnpm build
 
@@ -40,6 +67,8 @@ jobs:
         run: npm publish
 
   publish-github:
+    if: github.event_name == 'push'
+    needs: checks
     name: Publish to GitHub Packages
     runs-on: windows-latest
     permissions:

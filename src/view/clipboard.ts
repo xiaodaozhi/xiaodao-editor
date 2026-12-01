@@ -151,25 +151,14 @@ function parseCustomPayload(html: string): ParsedBlock[] {
     const text = payload.text as string | undefined;
     if (!type) return [];
 
-    // For blocks that support text content, use the stored text.
-    // For non-text blocks (like image), create a block with empty content.
-    const textBlocks: ParsedBlock[] = [];
-    if (text && text.length > 0) {
-      textBlocks.push({
-        type,
-        attrs: attrs ?? {},
-        content: inlineFromString(text),
-      });
-    } else {
-      // Block has no text content (e.g. image). Return it as a block
-      // with no content: the paste handler will treat it specially.
-      textBlocks.push({
-        type,
-        attrs: attrs ?? {},
-        content: [],
-      });
-    }
-    return textBlocks;
+    const runs: unknown = payload.content;
+    const content: InlineSeq = Array.isArray(runs) && runs.every((run) =>
+      run && run.type === 'text' && typeof run.text === 'string'
+        && (run.marks === undefined || (Array.isArray(run.marks) && run.marks.every(
+          (mark: { type?: unknown } | null) => mark && typeof mark.type === 'string',
+        ))))
+      ? runs : typeof text === 'string' ? inlineFromString(text) : [];
+    return [{ type, attrs: attrs ?? {}, content }];
   } catch {
     return [];
   }
@@ -488,6 +477,21 @@ function processChildren(children: NodeListOf<ChildNode> | ChildNode[], doc: Doc
       continue;
     }
 
+    // <table>: parse entire table into a single table block.
+    if (tag === 'table') {
+      const tattrs = parseHtmlTable(elem as HTMLTableElement);
+      if (tattrs) {
+        flushInline();
+        blocks.push({
+          type: 'table' as BlockType,
+          attrs: tattrs as unknown as Attrs,
+          content: [],
+        });
+        consecutiveBr = 0;
+      }
+      continue;
+    }
+
     if (TRUE_BLOCK_TAGS.has(tag)) {
       flushInline();
       const hasTrueBlockChildren = Array.from(elem.children).some(
@@ -548,20 +552,7 @@ function processChildren(children: NodeListOf<ChildNode> | ChildNode[], doc: Doc
       continue;
     }
 
-    // <table>: parse entire table into a single table block.
-    if (tag === 'table') {
-      const tattrs = parseHtmlTable(elem as HTMLTableElement);
-      if (tattrs) {
-        flushInline();
-        blocks.push({
-          type: 'table' as BlockType,
-          attrs: tattrs as unknown as Attrs,
-          content: [],
-        });
-        consecutiveBr = 0;
-      }
-      continue;
-    }
+
 
     // All other inline elements (b, i, u, s, code, a, etc.)
     // If any descendant is an <img>, recurse via processChildren so the img

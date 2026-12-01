@@ -42,13 +42,7 @@ import {
   ICON_IMAGE, ICON_SPINNER, ICON_RETRY, ICON_CLOSE, ICON_REPLACE, ICON_UPLOAD,
 } from '../view/ui/icons';
 import {
-  getUploadState, subscribeUploadState, setUploadState, dispatchUploadRequest,
-  createTempObjectUrl, registerUploadHandler, beginUpload, cleanupUploadState,
-  mockUpload,
-  type UploadState,
-  type UploadImageHandler,
-  type UploadRequestHandler,
-  type UploadCallbacks,
+  imageUploadsFor, type ImageUploads, type UploadState, type UploadImageHandler,
 } from '../view/imageUpload';
 import { useEditor, useEditable } from '../view/context';
 import { useI18n } from '../i18n';
@@ -140,9 +134,10 @@ const ImageBlock = defineComponent({
     const i18n = useI18n();
     const blockId = props.block.id;
 
+    const uploads = imageUploadsFor(editor);
     // Live upload status (side-channel, not in attrs)
-    const uploadState = ref<UploadState | null>(getUploadState(blockId));
-    const unsub = subscribeUploadState((id, s) => {
+    const uploadState = ref<UploadState | null>(uploads.get(blockId));
+    const unsub = uploads.subscribe((id, s) => {
       if (id === blockId) uploadState.value = s;
     });
     onBeforeUnmount(() => {
@@ -272,53 +267,17 @@ const ImageBlock = defineComponent({
     }
 
     function handleChosenFile(file: File): void {
-      // If this block already has a src, we are replacing it:
-      // mark it as pending for this block, and dispatch the upload.
-      // The block itself stays; only attrs change.
-      const tempPreviewUrl = createTempObjectUrl(file);
-      const controller = new AbortController();
-      setUploadState(blockId, {
-        status: 'pending',
-        progress: 0,
-        file,
-        tempPreviewUrl,
-        controller,
-      });
-      dispatchUploadRequest(file.name, file, controller, {
-        onProgress: (p01) => {
-          const cur = getUploadState(blockId);
-          if (!cur) return;
-          setUploadState(blockId, { ...cur, progress: Math.max(0, Math.min(1, p01)) });
-        },
-        onSuccess: (result) => {
-          const prev = getUploadState(blockId);
-          if (prev?.tempPreviewUrl && prev.tempPreviewUrl !== result.url) {
-            try {
-              URL.revokeObjectURL(prev.tempPreviewUrl);
-            } catch { /* ignore */ }
-          }
-          const baseAttrs = { ...props.block.attrs, src: result.url } as unknown as ImageAttrs;
-          const mergedAttrs: ImageAttrs = {
-            ...baseAttrs,
-            width: (result.width ?? baseAttrs.width) as number,
-            height: (result.height ?? baseAttrs.height) as number,
-            alt: (result.alt ?? baseAttrs.alt) as string,
-            title: (result.title ?? baseAttrs.title) as string,
-            fileId: (result.fileId ?? baseAttrs.fileId) as number,
-          };
-          editor.commands.setAttrs?.({ id: blockId, attrs: mergedAttrs });
-          setUploadState(blockId, null);
-        },
-        onError: (msg) => {
-          const cur = getUploadState(blockId);
-          if (!cur) return;
-          setUploadState(blockId, { ...cur, status: 'error', progress: 0, error: msg });
-        },
+      void uploads.upload(blockId, file, (result) => {
+        const attrs = { ...props.block.attrs, src: result.url };
+        editor.commands.setAttrs?.({ id: blockId, attrs: {
+          ...attrs,
+          ...Object.fromEntries(Object.entries(result).filter(([key, value]) => key !== 'url' && value !== undefined)),
+        } });
       });
     }
 
     function onRetryClick(): void {
-      const cur = getUploadState(blockId);
+      const cur = uploads.get(blockId);
       if (!cur || !cur.file) return;
       handleChosenFile(cur.file);
     }
@@ -473,7 +432,7 @@ const ImageBlock = defineComponent({
             onLoad: onImgLoad,
             onError: () => {
               if (!us || (us.status !== 'pending' && us.status !== 'error')) {
-                setUploadState(blockId, {
+                uploads.set(blockId, {
                   status: 'error',
                   progress: 0,
                   error: i18n.t('image.loadFailed'),
@@ -571,7 +530,8 @@ export interface ImageExtensionOptions {
   readonly upload?: UploadImageHandler;
   /**
    * Invoked when the LAST image block referencing a given fileId is
-   * removed/replaced. Hosts can use this to reclaim cloud storage.
+   * removed/replaced in this document. Undo can restore the reference.
+   * Recheck persisted references before collecting the underlying file.
    */
   readonly onFileCleanup?: (fileId: number) => void;
 }
@@ -585,43 +545,6 @@ function escapeHtmlAttr(s: string): string {
 }
 function escapeHtmlText(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-/**
- * Wrap an `UploadImageHandler` (Promise-based, percent 0–100) into the
- * `UploadRequestHandler` shape that `imageUpload.ts` expects internally
- * (callback-based, percent 0–1). When `handler` is null, fall back to the
- * built-in mock upload (object URL with fake progress).
- */
-function buildUploadRequestHandler(handler: UploadImageHandler | null): UploadRequestHandler {
-  if (handler) {
-    return (name, file, controller, callbacks) => {
-      handler(name, file, controller, (pct: number) => {
-        const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(1, pct / 100)) : 0;
-        callbacks.onProgress(clamped);
-      })
-        .then((result) => {
-          callbacks.onSuccess({
-            url: result.url,
-            width: result.width,
-            height: result.height,
-            alt: result.alt,
-            title: result.title,
-            fileId: result.fileId,
-          });
-        })
-        .catch((err) => {
-          if (controller.signal.aborted) return;
-          callbacks.onError(err instanceof Error ? err.message : String(err));
-        });
-    };
-  }
-  return (_name, file, _controller, callbacks: UploadCallbacks) => {
-    void mockUpload(file, callbacks.onProgress).then(
-      (r) => callbacks.onSuccess({ url: r.url, width: r.width, height: r.height }),
-      (err) => callbacks.onError(err instanceof Error ? err.message : String(err)),
-    );
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -765,50 +688,40 @@ async function runStartImageUpload(
   // --- Step 2: string URL → measure dims + setAttrs (no upload) -------
   if (typeof fileOrSrc === 'string') {
     const src = fileOrSrc;
-    try {
-      const measured = await new Promise<{ width?: number; height?: number }>((resolve) => {
-        if (typeof document === 'undefined') return resolve({});
-        const img = document.createElement('img');
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          resolve({
-            width: img.naturalWidth || undefined,
-            height: img.naturalHeight || undefined,
-          });
-        };
-        img.onload = finish;
-        img.onerror = finish;
-        img.src = src;
-        setTimeout(finish, 4000);
-      });
-      const attrs: Partial<ImageAttrs> = {
-        src,
-        width: measured.width,
-        height: measured.height,
+    const uploads = imageUploadsFor(editor);
+    const controller = new AbortController();
+    uploads.cancel(imageBlockId);
+    uploads.set(imageBlockId, { status: 'pending', progress: 0, controller });
+    const measured = await new Promise<{ width?: number; height?: number }>((resolve) => {
+      if (typeof document === 'undefined') return resolve({});
+      const img = document.createElement('img');
+      const finish = () => {
+        clearTimeout(timer);
+        img.onload = null;
+        img.onerror = null;
+        controller.signal.removeEventListener('abort', finish);
+        resolve({ width: img.naturalWidth || undefined, height: img.naturalHeight || undefined });
       };
-      editor.commands.setAttrs?.({ id: imageBlockId, attrs });
-    } catch {
-      editor.commands.setAttrs?.({ id: imageBlockId, attrs: { src } });
+      const timer = setTimeout(finish, 4000);
+      controller.signal.addEventListener('abort', finish, { once: true });
+      img.onload = finish;
+      img.onerror = finish;
+      img.src = src;
+    });
+    if (!controller.signal.aborted) {
+      uploads.set(imageBlockId, null);
+      const block = editor.getState().doc.blocks.get(imageBlockId);
+      if (block?.type === 'image') editor.commands.setAttrs?.({ id: imageBlockId, attrs: { ...block.attrs, ...measured, src } });
     }
     return imageBlockId;
   }
 
   // --- Step 3: File → upload + setAttrs -------------------------------
-  const result = await beginUpload(imageBlockId, fileOrSrc);
-  if (result.ok) {
-    const r = result.value;
-    const attrs: Partial<ImageAttrs> = {
-      src: r.url,
-      alt: r.alt,
-      title: r.title,
-      width: r.width,
-      height: r.height,
-      fileId: r.fileId,
-    };
-    editor.commands.setAttrs?.({ id: imageBlockId, attrs });
-  }
+  await imageUploadsFor(editor).upload(imageBlockId, fileOrSrc, (result) => {
+    const { url, ...attrs } = result;
+    const block = editor.getState().doc.blocks.get(imageBlockId!);
+    if (block?.type === 'image') editor.commands.setAttrs?.({ id: imageBlockId, attrs: { ...block.attrs, ...attrs, src: url } });
+  });
   return imageBlockId;
 }
 
@@ -817,8 +730,13 @@ async function runStartImageUpload(
 // ---------------------------------------------------------------------------
 
 interface ImagePluginState {
+  readonly uploads: ImageUploads;
   readonly refCounts: Map<number, number>;
-  readonly prevBlocks: ReadonlyMap<BlockId, Block>;
+}
+
+function managedFileId(block: Block | undefined): number | undefined {
+  const id = block?.type === 'image' ? block.attrs.fileId : undefined;
+  return typeof id === 'number' && Number.isFinite(id) && id > 0 ? id : undefined;
 }
 
 /** Walk every block in the document, count fileIds across all image blocks.
@@ -826,11 +744,8 @@ interface ImagePluginState {
 function computeRefCounts(blocks: ReadonlyMap<BlockId, Block>): Map<number, number> {
   const out = new Map<number, number>();
   for (const block of blocks.values()) {
-    if (block.type !== 'image') continue;
-    const fid = (block.attrs as unknown as ImageAttrs).fileId;
-    if (typeof fid === 'number' && Number.isFinite(fid) && fid > 0) {
-      out.set(fid, (out.get(fid) ?? 0) + 1);
-    }
+    const id = managedFileId(block);
+    if (id) out.set(id, (out.get(id) ?? 0) + 1);
   }
   return out;
 }
@@ -839,25 +754,21 @@ function createImageUploadPlugin(
   upload: UploadImageHandler | null,
   onFileCleanup: ((fileId: number) => void) | undefined,
 ): Plugin {
-  // Held in a closure-scoped let so onDestroy can call them. `ctx.editor`
-  // is only available inside `init`, but `onDestroy` does not receive ctx.
-  let unregisterStartMethod: (() => void) | null = null;
-
   return {
     name: 'image-upload',
 
     init(state, ctx) {
       // 1) Inject the upload handler into the imageUpload.ts side-channel
       //    so ImageBlock's replace/upload flow can call it.
-      const uploadHandler = buildUploadRequestHandler(upload);
-      registerUploadHandler(uploadHandler);
+      const uploads = imageUploadsFor(ctx.editor);
+      uploads.handler = upload;
 
       // 2) Expose the async `startImageUpload` orchestrator as an
       //    extension method. The view layer (BlockEditor) reads it via
       //    `editor.getExtensionMethod('startImageUpload')` and forwards
       //    to Vue components through the existing useBeginImageUpload()
       //    injection key: no Image-specific knowledge in BlockEditor.
-      unregisterStartMethod = ctx.editor.registerExtensionMethod(
+      ctx.editor.registerExtensionMethod(
         START_IMAGE_UPLOAD_METHOD,
         (fileOrSrc: File | string, beginOpts?: BeginImageUploadOpts) =>
           runStartImageUpload(ctx.editor, fileOrSrc, beginOpts ?? {}),
@@ -866,46 +777,48 @@ function createImageUploadPlugin(
       // 3) Seed plugin state with ref-counts derived from the initial doc
       //    so the first applyTransaction comparison is accurate.
       return {
+        uploads,
         refCounts: computeRefCounts(state.doc.blocks),
-        prevBlocks: state.doc.blocks,
       } satisfies ImagePluginState;
     },
 
-    applyTransaction(_tr, prevState, nextDoc, _nextSelection, _ctx) {
-      const prev = prevState.pluginState['image-upload'] as ImagePluginState | undefined;
-      const prevRefCounts = prev?.refCounts ?? new Map<number, number>();
-      const prevBlocks = prev?.prevBlocks ?? nextDoc.blocks;
-
-      const newRefCounts = computeRefCounts(nextDoc.blocks);
-
-      // Trigger onFileCleanup for any fileId whose reference count
-      // dropped from >0 to 0 in this transaction.
-      for (const [fid, prevCount] of prevRefCounts) {
-        const newCount = newRefCounts.get(fid) ?? 0;
-        if (newCount === 0 && prevCount > 0) {
-          onFileCleanup?.(fid);
+    applyTransaction(tr, prevState, nextDoc, _selection, ctx, changes) {
+      const prev = prevState.pluginState['image-upload'] as ImagePluginState;
+      if (nextDoc === prevState.doc) return prev;
+      const changed = changes?.changed ?? nextDoc.blocks.keys();
+      const removed = changes?.removed ?? Array.from(prevState.doc.blocks.keys()).filter(id => !nextDoc.blocks.has(id));
+      const uploads = prev.uploads;
+      let counts = prev.refCounts;
+      const released = new Set<number>();
+      for (const id of [...changed, ...removed]) {
+        const before = prevState.doc.blocks.get(id);
+        const after = nextDoc.blocks.get(id);
+        if (before?.type === 'image' && after?.type !== 'image') uploads.cancel(id);
+        const oldId = managedFileId(before);
+        const newId = managedFileId(after);
+        if (oldId === newId) continue;
+        if (counts === prev.refCounts) counts = new Map(counts);
+        if (oldId) {
+          const count = counts.get(oldId)! - 1;
+          if (count) counts.set(oldId, count);
+          else counts.delete(oldId);
+          released.add(oldId);
+        }
+        if (newId) counts.set(newId, (counts.get(newId) ?? 0) + 1);
+      }
+      for (const fid of released) {
+        if (!counts.has(fid) && prev.refCounts.has(fid)) onFileCleanup?.(fid);
+      }
+      for (const step of tr.steps) {
+        if ((step.op === 'insertBlock' || step.op === 'replaceBlock') && step.type === 'image') {
+          uploads.resumePaste(ctx.editor, step.id, step.attrs);
         }
       }
-
-      // Clean up transient upload state for any removed blocks. The
-      // upload side-channel lives outside the document so a normal
-      // transaction rollback wouldn't touch it.
-      const removed: BlockId[] = [];
-      for (const [id] of prevBlocks) {
-        if (!nextDoc.blocks.has(id)) removed.push(id);
-      }
-      if (removed.length > 0) cleanupUploadState(removed);
-
-      return {
-        refCounts: newRefCounts,
-        prevBlocks: nextDoc.blocks,
-      } satisfies ImagePluginState;
+      return counts === prev.refCounts ? prev : { uploads, refCounts: counts };
     },
 
-    onDestroy() {
-      registerUploadHandler(null);
-      unregisterStartMethod?.();
-      unregisterStartMethod = null;
+    onDestroy(ctx) {
+      if (ctx) imageUploadsFor(ctx.editor).reset();
     },
   };
 }
@@ -923,7 +836,7 @@ function createImageUploadPlugin(
  *     upload: async (name, file, controller, onProgress) => {
  *       // upload `file` to your cloud; return { url, width, height, fileId }
  *     },
- *     onFileCleanup: (fileId) => api.deleteCloudFile(fileId),
+ *     onFileCleanup: (fileId) => api.scheduleFileCollection(fileId),
  *   });
  *   new Editor({ extensions: [...BuiltinExtensions.filter(e => e.name !== 'image'), myExt] });
  *   ```
@@ -957,10 +870,10 @@ export function createImageExtension(options: ImageExtensionOptions = {}): Exten
     commands: [
       {
         name: CANCEL_IMAGE_UPLOAD_COMMAND,
-        run: (args) => (_state, _dispatch) => {
+        run: (args) => (state, _dispatch) => {
           const blockId = (args as { blockId?: BlockId })?.blockId;
           if (typeof blockId !== 'string') return false;
-          setUploadState(blockId, null);
+          (state.pluginState['image-upload'] as ImagePluginState).uploads.cancel(blockId);
           return true;
         },
       },

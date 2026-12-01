@@ -67,6 +67,11 @@ export function popupViewport(): PopupViewport {
   };
 }
 
+/** CSS fixed bottom insets are relative to the layout viewport. */
+export function fixedBottomInset(baseline: number): number {
+  return Math.max(0, document.documentElement.clientHeight - baseline);
+}
+
 /** Observe viewport changes and, when supplied, scrolling that can move the anchor. */
 export function onPopupViewportChange(
   handler: () => void,
@@ -138,12 +143,12 @@ export function placeBelow(
   if (above) {
     top = Math.max(viewport.top + margin + topMargin, bottomBaseline - popupSize.height);
     bottom = bottomBaseline;
-    availableHeight = Math.max(120, spaceAbove);
+    availableHeight = Math.max(0, spaceAbove - margin);
   } else {
     // Pop down (default, and forced when forceDirection='down').
     top = topBaseline;
     bottom = top + popupSize.height;
-    availableHeight = Math.max(120, spaceBelow);
+    availableHeight = Math.max(0, spaceBelow - margin);
   }
 
   // Clamp horizontally to the viewport.
